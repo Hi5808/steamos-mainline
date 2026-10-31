@@ -1,0 +1,23 @@
+diff --git a/libs/vkd3d/memory.c b/libs/vkd3d/memory.c
+index ef0bb46..8042ca6 100644
+--- a/libs/vkd3d/memory.c
++++ b/libs/vkd3d/memory.c
+@@ -759,6 +759,18 @@ static HRESULT vkd3d_select_memory_flags(struct d3d12_device *device, const D3D1
+             return E_INVALIDARG;
+     }
+ 
++    /* HOST_CACHED is a performance hint. Some UMA drivers (e.g. PanVK on
++     * non-IO-coherent Mali without a WB mmap type) expose no HOST_CACHED type
++     * at all; the suballocator has no CACHED fallback, so READBACK and
++     * WRITE_BACK custom heaps would fail with E_OUTOFMEMORY. Drop the hint. */
++    if ((*type_flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) &&
++            !vkd3d_find_memory_types_with_flags(device, *type_flags))
++    {
++        FIXME_ONCE("No HOST_CACHED memory type, using uncached host-visible memory for READBACK.\n");
++        *type_flags &= ~VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
++        *type_flags |= VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++    }
++
+     return S_OK;
+ }
+ 

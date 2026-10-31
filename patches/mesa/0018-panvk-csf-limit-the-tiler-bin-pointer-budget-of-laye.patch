@@ -1,0 +1,58 @@
+From 421748d802c6a1bc05c6cd7f2f26455ee795e1f1 Mon Sep 17 00:00:00 2001
+From: Grok Bot <bot@local>
+Date: Sat, 17 Oct 2026 09:39:02 -1000
+Subject: [PATCH] panvk/csf: limit the tiler bin-pointer budget of layered
+ tiler contexts
+
+A tiler context serves up to MAX_LAYERS_PER_TILER_DESC layers, but the
+hierarchy mask was chosen with a whole heap chunk of bin pointers per
+layer. Layered passes on large framebuffers then never complete (job
+timeout): 4096x4096x7, 32768x32768x8 and vkd3d-proton's attachment-less
+passes (32768x32768x256) on Mali-G610, panthor and kbase alike.
+
+Split the chunk between the layers of a context and cap the per-layer
+budget at 128 KiB for layered contexts (measured: 256 KiB still hangs).
+PANVK_TILER_BIN_BUDGET=<bytes> overrides the budget for investigation.
+---
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c | 24 ++++++++++++++++++++-
+ 1 file changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 2dc160e..243ee82 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -1425,8 +1425,30 @@ get_tiler_desc(struct panvk_cmd_buffer *cmdbuf)
+       assert(max_levels >= 2);
+ 
+       /* The tiler chunk start with a header of 64 bytes */
++      /* PANVK_TILER_BIN_BUDGET (bytes) overrides the per-context bin
++       * pointer budget, for investigating layered-rendering hangs. */
++      static int64_t bin_budget_env = -1;
++      if (bin_budget_env < 0) {
++         const char *e = getenv("PANVK_TILER_BIN_BUDGET");
++         bin_budget_env = e ? strtoll(e, NULL, 0) : 0;
++      }
++      /* A tiler context serves up to MAX_LAYERS_PER_TILER_DESC layers and
++       * the bin pointer arrays of all of them have to fit in the heap chunk
++       * together; budgeting a whole chunk per layer makes layered passes on
++       * large framebuffers (vkd3d's attachment-less passes: 32768x32768x256)
++       * never complete (job timeout). Split the chunk between the layers. */
++      unsigned ctx_layers =
++         CLAMP(cmdbuf->state.gfx.render.layer_count, 1, MAX_LAYERS_PER_TILER_DESC);
++      unsigned bin_budget = (phys_dev->csf.tiler.chunk_size - 64) / ctx_layers;
++      /* Measured on G610 (panthor and kbase): layered contexts with more
++       * than 128 KiB of bin pointers per layer time out (4096x4096x7,
++       * 32768x32768x8) even when chunk/ctx_layers is larger; cap it. */
++      if (ctx_layers > 1)
++         bin_budget = MIN2(bin_budget, 128 * 1024);
++      if (bin_budget_env > 0 && bin_budget_env < bin_budget)
++         bin_budget = bin_budget_env;
+       cfg.hierarchy_mask = panvk_select_tiler_hierarchy_mask(
+-         phys_dev, &cmdbuf->state.gfx, phys_dev->csf.tiler.chunk_size - 64);
++         phys_dev, &cmdbuf->state.gfx, bin_budget);
+       cfg.fb_width = fb->width_px;
+       cfg.fb_height = fb->height_px;
+ 
+-- 
+2.47.3
+

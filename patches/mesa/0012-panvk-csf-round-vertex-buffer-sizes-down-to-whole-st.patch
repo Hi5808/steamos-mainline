@@ -1,0 +1,42 @@
+From af71cfcd9b9deab933b97e17c64a18ba0e2eedea Mon Sep 17 00:00:00 2001
+From: Grok Bot <bot@local>
+Date: Sat, 17 Oct 2026 00:55:00 -1000
+Subject: [PATCH 12/13] panvk/csf: round vertex buffer sizes down to whole
+ strides
+
+Vulkan treats a vertex attribute as out of bounds once offset + size
+exceeds vertexBufferRangeSize - (vertexBufferRangeSize % stride); the HW
+only checks the byte size, so a vertex straddling the end of the range
+returned partial data instead of (0,0,0,1) under robustBufferAccess2.
+---
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 505e1c2..87137ad 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -395,9 +395,19 @@ prepare_vs_driver_set(struct panvk_cmd_buffer *cmdbuf, uint32_t repeat_count)
+          const bool nulldesc = (vb->address == 0 && vb->size == 0);
+ 
+          if ((vi->bindings_valid & BITFIELD_BIT(i)) && !nulldesc) {
++            /* Vulkan: an attribute is out of bounds once it crosses
++             * size - (size % stride), so a vertex straddling the end of
++             * the range must read as (0,0,0,1). The HW only bounds-checks
++             * against the byte size, so round the size down to whole
++             * strides.
++             */
++            const uint32_t vb_stride = dyns->vi_binding_strides[i];
++            uint32_t size = vb->size;
++            if (vb_stride)
++               size -= size % vb_stride;
+             pan_cast_and_pack(&descs[vb_offset + i], BUFFER, cfg) {
+                cfg.address = vb->address;
+-               cfg.size = vb->size;
++               cfg.size = size;
+             }
+          } else {
+             /* Write a NullDescriptor and rely on OOB behavior */
+-- 
+2.47.3
+

@@ -1,0 +1,51 @@
+From cc29184954f28738d004d997d9e7270b9518018a Mon Sep 17 00:00:00 2001
+From: Grok Bot <bot@local>
+Date: Sat, 17 Oct 2026 00:38:48 -1000
+Subject: [PATCH 08/13] panvk: keep PSIZ/LAYER/VIEWPORT/PRIMITIVE_ID scalar in
+ the gpu_prerast passthrough VS
+
+The generic passthrough stored every record slot as a vec4, so a TES
+gl_PointSize reached nir_lower_point_size as a vec4 (assert
+psiz->num_components == 1). Match the GS/VP passthroughs.
+---
+ src/panfrost/vulkan/panvk_vX_shader.c | 21 +++++++++++++++++++--
+ 1 file changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index e0b5d76..d242eeb 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -1351,11 +1351,28 @@ panvk_gpu_prerast_passthrough_nir(const nir_shader *source, uint64_t outputs,
+ 
+        unsigned slot = util_bitcount64(outputs & BITFIELD64_MASK(location));
+        nir_def *addr = nir_iadd_imm(&b, record, slot * 16);
+-       nir_def *value = nir_load_global(&b, 4, 32, addr, .align_mul = 16);
++       /* Scalar sysval outputs stay scalar; nir_lower_point_size and the
++        * IDVS position/psiz/layer packing expect one component. */
++       unsigned ncomp = 4;
+        nir_alu_type type = t->type[location] ? t->type[location]
+                                              : nir_type_float32;
++       switch (location) {
++       case VARYING_SLOT_PSIZ:
++          ncomp = 1;
++          type = nir_type_float32;
++          break;
++       case VARYING_SLOT_LAYER:
++       case VARYING_SLOT_VIEWPORT:
++       case VARYING_SLOT_PRIMITIVE_ID:
++          ncomp = 1;
++          type = nir_type_int32;
++          break;
++       default:
++          break;
++       }
++       nir_def *value = nir_load_global(&b, ncomp, 32, addr, .align_mul = 16);
+        nir_store_output(&b, value, nir_imm_int(&b, 0), .base = layout_idx,
+-                        .write_mask = 0xf,
++                        .write_mask = BITFIELD_MASK(ncomp),
+                         .src_type = type,
+                         .io_semantics = { .location = location, .num_slots = 1 });
+     }
+-- 
+2.47.3
+

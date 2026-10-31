@@ -1,0 +1,28 @@
+From d93bf5ddf03404bb766ff2c45fa470f143bc3ba5 Mon Sep 17 00:00:00 2001
+From: Grok Bot <bot@local>
+Date: Sat, 17 Oct 2026 00:26:27 -1000
+Subject: [PATCH 05/13] panvk: DCE before dropping dead TES inputs so compact
+ arrayed vars don't survive the TES->VS switch
+
+---
+ src/panfrost/vulkan/panvk_vX_shader.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index be96a9a..3ab608e 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -949,6 +949,10 @@ panvk_lower_tes(nir_shader *nir, struct panvk_gpu_prerast_tess_info *t)
+ 
+    NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in, glsl_type_size, 0);
+    NIR_PASS(_, nir, nir_opt_constant_folding);
++   /* The TES becomes a VS below; arrayed compact inputs such as
++    * gl_ClipDistance[][] are invalid there. DCE the dead derefs first,
++    * otherwise nir_remove_dead_variables still sees them as uses. */
++   NIR_PASS(_, nir, nir_opt_dce);
+    NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_shader_in, NULL);
+    NIR_PASS(_, nir, panvk_tess_lower);
+    /* PointMode may be set only on the TCS. poly_nir_lower_tes() then emits
+-- 
+2.47.3
+

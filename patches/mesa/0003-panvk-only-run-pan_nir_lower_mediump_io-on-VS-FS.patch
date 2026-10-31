@@ -1,0 +1,29 @@
+From 256c5fd3998369397cf5d31b084915be2c53ee85 Mon Sep 17 00:00:00 2001
+From: Grok Bot <bot@local>
+Date: Fri, 16 Oct 2026 23:52:28 -1000
+Subject: [PATCH 03/13] panvk: only run pan_nir_lower_mediump_io on VS/FS
+
+---
+ src/panfrost/vulkan/panvk_vX_shader.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index e7a404e..dba2db5 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -2911,7 +2911,11 @@ panvk_lower_nir_io(nir_shader *nir)
+     */
+    NIR_PASS(_, nir, nir_opt_constant_folding);
+ 
+-   pan_nir_lower_mediump_io(nir);
++   /* Only VS/FS varyings are linked through the mediump path; GS/TCS/TES
++    * (gpu_prerast) hit the "Unsupported shader" assert. */
++   if (nir->info.stage == MESA_SHADER_VERTEX ||
++       nir->info.stage == MESA_SHADER_FRAGMENT)
++      pan_nir_lower_mediump_io(nir);
+ }
+ 
+ static VkResult
+-- 
+2.47.3
+

@@ -1,0 +1,31 @@
+From 95a35d6279669d77d096f655c69515da9a1fc13b Mon Sep 17 00:00:00 2001
+From: Grok Bot <bot@local>
+Date: Sat, 17 Oct 2026 02:49:49 -1000
+Subject: [PATCH] panvk/csf: accept VK_PIPELINE_STAGE_2_NONE in
+ CmdWriteTimestamp2
+
+---
+ src/panfrost/vulkan/csf/panvk_vX_cmd_query.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_query.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_query.c
+index 15d15b3..d3cdae4 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_query.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_query.c
+@@ -1319,6 +1319,13 @@ panvk_per_arch(CmdWriteTimestamp2)(VkCommandBuffer commandBuffer,
+    VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
+ 
++   /* Synchronization2 allows VK_PIPELINE_STAGE_2_NONE here (vkd3d-proton uses
++    * it to pre-initialize timestamp query heaps). It has no stage to wait on,
++    * so treat it like TOP_OF_PIPE instead of tripping the single-stage assert
++    * (or producing an empty subqueue mask in release builds). */
++   if (stage == VK_PIPELINE_STAGE_2_NONE)
++      stage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
++
+    panvk_cmd_write_timestamp_query(cmd, stage, pool, query);
+ }
+ 
+-- 
+2.47.3
+

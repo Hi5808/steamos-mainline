@@ -1,0 +1,321 @@
+From 055b5aec21bb0ec1511373c3aa615ebf0dd77aab Mon Sep 17 00:00:00 2001
+From: Grok Bot <bot@local>
+Date: Sat, 17 Oct 2026 00:37:04 -1000
+Subject: [PATCH 06/13] panvk: pack GS clip/cull outputs and remap GS/TCS
+ clip/cull inputs to the packed record layout
+
+VS/TES outputs are repacked into clip0/clip1 (clip only) and cull0/cull1
+(cull only), but the GS/TCS read their inputs in the merged layout from
+nir_merge_clip_cull_distance_vars (cull[i] at merged index nclip + i), and
+the GS wrote its outputs in the merged layout with unwritten lanes that
+the passthrough VS forwarded as whole vec4s. Pack GS outputs at every
+EmitVertex, remap merged-layout per-vertex input loads to the packed
+slots, run the cull-flag lowering on the GS passthrough VS, and pass the
+GS clip count to the XFB gather.
+---
+ src/panfrost/vulkan/panvk_vX_shader.c | 230 ++++++++++++++++++++++----
+ 1 file changed, 197 insertions(+), 33 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 3ab608e..e0b5d76 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -513,6 +513,54 @@ panvk_create_dist_var(nir_shader *nir, nir_variable_mode mode,
+    return var;
+ }
+ 
++/* Store the clip/cull distances as panvk's packed layout: clip0/clip1 hold
++ * clip distances only (unused lanes 1.0), cull0/cull1 hold cull distances
++ * only (unused lanes 0.0). The FS lowering, the cull-flag lowering and the
++ * gpu_prerast record consumers all expect this layout.
++ */
++static void
++panvk_store_packed_dists(nir_builder *b, const struct panvk_dist_elem clip[8],
++                         const struct panvk_dist_elem cull[8], unsigned nclip,
++                         unsigned ncull, nir_variable *outs[4])
++{
++   nir_def *clip_v[8], *cull_v[8];
++   for (unsigned i = 0; i < 8; i++) {
++      clip_v[i] = i < nclip && clip[i].var
++                     ? nir_load_array_var_imm(b, clip[i].var, clip[i].idx)
++                     : nir_imm_float(b, 1.0f);
++      cull_v[i] =
++         i < ncull && cull[i].var
++            ? nir_load_array_var_imm(b, cull[i].var, cull[i].idx)
++            : nir_imm_float(b, 0.0f);
++   }
++
++   for (unsigned i = 0; i < 4; i++) {
++      if (outs[i])
++         nir_store_var(b, outs[i],
++                       nir_vec(b, i < 2 ? &clip_v[(i % 2) * 4]
++                                        : &cull_v[(i % 2) * 4], 4),
++                       0xf);
++   }
++}
++
++static void
++panvk_create_packed_dist_outputs(nir_shader *nir, unsigned nclip,
++                                 unsigned ncull, nir_variable *outs[4])
++{
++   outs[0] = nclip ? panvk_create_dist_var(nir, nir_var_shader_out,
++                                           VARYING_SLOT_CLIP_DIST0, "clip0")
++                   : NULL;
++   outs[1] = nclip > 4 ? panvk_create_dist_var(nir, nir_var_shader_out,
++                                               VARYING_SLOT_CLIP_DIST1, "clip1")
++                       : NULL;
++   outs[2] = ncull ? panvk_create_dist_var(nir, nir_var_shader_out,
++                                           VARYING_SLOT_CULL_DIST0, "cull0")
++                   : NULL;
++   outs[3] = ncull > 4 ? panvk_create_dist_var(nir, nir_var_shader_out,
++                                               VARYING_SLOT_CULL_DIST1, "cull1")
++                       : NULL;
++}
++
+ static bool
+ panvk_lower_clip_cull_vs(nir_shader *nir)
+ {
+@@ -526,46 +574,151 @@ panvk_lower_clip_cull_vs(nir_shader *nir)
+ 
+    nir_builder b =
+       nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(nir)));
+-   nir_def *clip_v[8], *cull_v[8];
+-   for (unsigned i = 0; i < 8; i++) {
+-      clip_v[i] = i < nclip && clip[i].var
+-                     ? nir_load_array_var_imm(&b, clip[i].var, clip[i].idx)
+-                     : nir_imm_float(&b, 1.0f);
+-      cull_v[i] =
+-         i < ncull && cull[i].var
+-            ? nir_load_array_var_imm(&b, cull[i].var, cull[i].idx)
+-            : nir_imm_float(&b, 0.0f);
++   nir_variable *outs[4];
++   panvk_create_packed_dist_outputs(nir, nclip, ncull, outs);
++   panvk_store_packed_dists(&b, clip, cull, nclip, ncull, outs);
++   panvk_dist_vars_to_temp(nir, clip, cull);
++
++   return nir_progress(true, nir_shader_get_entrypoint(nir),
++                       nir_metadata_none);
++}
++
++/* Same packing for a GS, at every EmitVertex: the outputs were lowered to
++ * temporaries, so the real output vars hold the vertex's values right before
++ * the emit. Without this the GS records keep the merged clip+cull layout
++ * with unwritten lanes, which the passthrough VS forwards as garbage.
++ */
++static bool
++panvk_lower_clip_cull_gs(nir_shader *nir)
++{
++   struct panvk_dist_elem clip[8], cull[8];
++   if (!panvk_collect_dist_vars(nir, nir_var_shader_out, clip, cull))
++      return false;
++
++   const unsigned nclip = nir->info.clip_distance_array_size;
++   const unsigned ncull = nir->info.cull_distance_array_size;
++   assert(nclip <= 8 && ncull <= 8);
++
++   nir_variable *outs[4];
++   panvk_create_packed_dist_outputs(nir, nclip, ncull, outs);
++
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   nir_builder b = nir_builder_create(impl);
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr_safe(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         if (intr->intrinsic != nir_intrinsic_emit_vertex &&
++             intr->intrinsic != nir_intrinsic_emit_vertex_with_counter)
++            continue;
++         b.cursor = nir_before_instr(instr);
++         panvk_store_packed_dists(&b, clip, cull, nclip, ncull, outs);
++      }
+    }
+ 
+    panvk_dist_vars_to_temp(nir, clip, cull);
++   return nir_progress(true, impl, nir_metadata_none);
++}
+ 
+-   if (nclip) {
+-      nir_store_var(&b,
+-                    panvk_create_dist_var(nir, nir_var_shader_out,
+-                                          VARYING_SLOT_CLIP_DIST0, "clip0"),
+-                    nir_vec(&b, &clip_v[0], 4), 0xf);
+-   }
+-   if (nclip > 4) {
+-      nir_store_var(&b,
+-                    panvk_create_dist_var(nir, nir_var_shader_out,
+-                                          VARYING_SLOT_CLIP_DIST1, "clip1"),
+-                    nir_vec(&b, &clip_v[4], 4), 0xf);
++/* GS/TCS inputs come from VS/TES records in the packed layout above, but the
++ * consumer's NIR (nir_merge_clip_cull_distance_vars) addresses them in the
++ * merged layout, with cull[i] at merged index nclip_in + i. Returns nclip_in
++ * as seen by the consumer.
++ */
++static unsigned
++panvk_dist_inputs_nclip(nir_shader *nir)
++{
++   nir_variable *vars[2] = {NULL};
++   unsigned n = 0;
++   nir_foreach_shader_in_variable(var, nir) {
++      if (!var->data.compact ||
++          (var->data.location != VARYING_SLOT_CLIP_DIST0 &&
++           var->data.location != VARYING_SLOT_CLIP_DIST1))
++         continue;
++      if (n < 2)
++         vars[n] = var;
++      n++;
+    }
+-   if (ncull) {
+-      nir_store_var(&b,
+-                    panvk_create_dist_var(nir, nir_var_shader_out,
+-                                          VARYING_SLOT_CULL_DIST0, "cull0"),
+-                    nir_vec(&b, &cull_v[0], 4), 0xf);
++   if (n == 0)
++      return 8;
++
++   if (n == 2) {
++      /* The cull var sits right after the clip var. */
++      nir_variable *c = vars[0], *k = vars[1];
++      unsigned c_off = (c->data.location - VARYING_SLOT_CLIP_DIST0) * 4 +
++                       c->data.location_frac;
++      unsigned k_off = (k->data.location - VARYING_SLOT_CLIP_DIST0) * 4 +
++                       k->data.location_frac;
++      return MAX2(c_off, k_off);
+    }
+-   if (ncull > 4) {
+-      nir_store_var(&b,
+-                    panvk_create_dist_var(nir, nir_var_shader_out,
+-                                          VARYING_SLOT_CULL_DIST1, "cull1"),
+-                    nir_vec(&b, &cull_v[4], 4), 0xf);
++
++   /* A single merged var: clip-only or cull-only. The merge pass leaves no
++    * marker, so go by the declared name (glslang "gl_CullDistance", DXVK
++    * "cull_distances"); default to clip.
++    */
++   const struct glsl_type *t = vars[0]->type;
++   if (nir_is_arrayed_io(vars[0], nir->info.stage))
++      t = glsl_get_array_element(t);
++   const char *name = vars[0]->name;
++   if (name && (strstr(name, "Cull") || strstr(name, "cull")))
++      return 0;
++   return glsl_get_length(t);
++}
++
++static bool
++panvk_remap_dist_inputs_intr(nir_builder *b, nir_intrinsic_instr *intr,
++                             void *data)
++{
++   const unsigned nclip = *(const unsigned *)data;
++   if (intr->intrinsic != nir_intrinsic_load_per_vertex_input)
++      return false;
++
++   nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
++   if (sem.location != VARYING_SLOT_CLIP_DIST0 &&
++       sem.location != VARYING_SLOT_CLIP_DIST1)
++      return false;
++
++   nir_src *off = nir_get_io_offset_src(intr);
++   if (!nir_src_is_const(*off))
++      return false;
++
++   const unsigned e0 =
++      (sem.location - VARYING_SLOT_CLIP_DIST0 + nir_src_as_uint(*off)) * 4 +
++      nir_intrinsic_component(intr);
++   const unsigned ncomp = intr->def.num_components;
++   if (e0 + ncomp <= nclip)
++      return false;
++
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def *comps[4];
++   for (unsigned c = 0; c < ncomp; c++) {
++      const unsigned e = e0 + c;
++      const bool is_cull = e >= nclip;
++      const unsigned d = is_cull ? e - nclip : e;
++      nir_intrinsic_instr *ld =
++         nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
++      ld->num_components = 1;
++      ld->def.num_components = 1;
++      nir_io_semantics nsem = sem;
++      nsem.location = (is_cull ? VARYING_SLOT_CULL_DIST0
++                               : VARYING_SLOT_CLIP_DIST0) + d / 4;
++      nsem.num_slots = 1;
++      nir_intrinsic_set_io_semantics(ld, nsem);
++      nir_intrinsic_set_component(ld, d % 4);
++      nir_builder_instr_insert(b, &ld->instr);
++      nir_src_rewrite(nir_get_io_offset_src(ld), nir_imm_int(b, 0));
++      comps[c] = &ld->def;
+    }
++   nir_def_replace(&intr->def, nir_vec(b, comps, ncomp));
++   return true;
++}
+ 
+-   return nir_progress(true, nir_shader_get_entrypoint(nir),
+-                       nir_metadata_none);
++static bool
++panvk_remap_dist_inputs(nir_shader *nir, unsigned nclip)
++{
++   return nir_shader_intrinsics_pass(nir, panvk_remap_dist_inputs_intr,
++                                     nir_metadata_control_flow, &nclip);
+ }
+ 
+ static bool
+@@ -650,6 +803,8 @@ panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
+    if (nir->info.stage == MESA_SHADER_VERTEX ||
+        nir->info.stage == MESA_SHADER_TESS_EVAL)
+       NIR_PASS(_, nir, panvk_lower_clip_cull_vs);
++   else if (nir->info.stage == MESA_SHADER_GEOMETRY)
++      NIR_PASS(_, nir, panvk_lower_clip_cull_gs);
+ 
+ #if PAN_ARCH < 9
+    /* This needs to be done just after the io_to_temporaries pass, because we
+@@ -3673,11 +3828,13 @@ panvk_compile_shader(struct panvk_device *dev,
+       shader->gpu_prerast.io.abi_version = PANVK_GPU_PRERAST_ABI_VERSION;
+       shader->gpu_prerast.has_side_effects = nir->info.writes_memory;
+ 
++      const unsigned nclip_in = panvk_dist_inputs_nclip(nir);
+       panvk_lower_nir(dev, nir, info->set_layout_count, info->set_layouts,
+                       info->robustness, state, &shader->desc_info, false);
+       nir_assign_io_var_locations(nir, nir_var_shader_out);
+       panvk_lower_nir_io(nir);
+       NIR_PASS(_, nir, nir_opt_constant_folding);
++      NIR_PASS(_, nir, panvk_remap_dist_inputs, nclip_in);
+       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+ 
+       gs->outputs_written = nir->info.outputs_written;
+@@ -3687,7 +3844,8 @@ panvk_compile_shader(struct panvk_device *dev,
+       if (gs->xfb)
+          gs->record_stride += 16;
+       panvk_gpu_prerast_gather_xfb(&shader->gpu_prerast.xfb, nir->xfb_info,
+-                                   gs->outputs_written, 0);
++                                   gs->outputs_written,
++                                   nir->info.clip_distance_array_size);
+       gs->max_vertices = MAX2(nir->info.gs.vertices_out, 1);
+       gs->index_stride = ALIGN_POT(2 * gs->max_vertices, 4);
+       gs->invocations = MAX2(nir->info.gs.invocations, 1);
+@@ -3708,6 +3866,10 @@ panvk_compile_shader(struct panvk_device *dev,
+       panvk_lower_nir(dev, pt_nir, info->set_layout_count, info->set_layouts,
+                       info->robustness, state, &pt_desc_info, false);
+       NIR_PASS(_, pt_nir, nir_opt_constant_folding);
++      if (pt_nir->info.outputs_written &
++          (VARYING_BIT_CULL_DIST0 | VARYING_BIT_CULL_DIST1))
++         nir_shader_intrinsics_pass(pt_nir, panvk_lower_cull_dist_flags_intr,
++                                    nir_metadata_control_flow, NULL);
+       struct pan_varying_layout pt_layout;
+       pan_varying_collect_formats(&pt_layout, pt_nir, inputs.gpu_id);
+       pan_build_varying_layout_compact(&pt_layout, pt_nir, inputs.gpu_id);
+@@ -3748,10 +3910,12 @@ panvk_compile_shader(struct panvk_device *dev,
+ 
+       shader->gpu_prerast.has_side_effects = nir->info.writes_memory;
+ 
++      const unsigned nclip_in = panvk_dist_inputs_nclip(nir);
+       NIR_PASS(_, nir, nir_lower_var_copies);
+       NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
+                glsl_type_size, 0);
+       NIR_PASS(_, nir, nir_opt_constant_folding);
++      NIR_PASS(_, nir, panvk_remap_dist_inputs, nclip_in);
+       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+ 
+       panvk_tess_record_info(t, nir);
+-- 
+2.47.3
+

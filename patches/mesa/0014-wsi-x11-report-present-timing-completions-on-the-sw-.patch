@@ -1,0 +1,32 @@
+From b2e12f7092cd6154c29d702ecc63026c44716f9d Mon Sep 17 00:00:00 2001
+From: Grok Bot <bot@local>
+Date: Sat, 17 Oct 2026 01:41:11 -1000
+Subject: [PATCH] wsi/x11: report present timing completions on the sw
+ (XPutImage/MIT-SHM) path
+
+---
+ src/vulkan/wsi/wsi_common_x11.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/vulkan/wsi/wsi_common_x11.c b/src/vulkan/wsi/wsi_common_x11.c
+index eb1801f..7a7ac22 100644
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -2002,6 +2002,14 @@ x11_present_to_x11_sw(struct x11_swapchain *chain, uint32_t image_index)
+    free(err);
+    free(geom);
+ 
++   /* The sw path has no PresentCompleteNotify, so x11_present_complete() never
++    * runs. Report present timing here (the copy has been flushed to the server)
++    * or a client that enabled VK_EXT_present_timing never gets its requests back
++    * (vkd3d-proton fills its ID correlation list and stops presenting). */
++   if (chain->base.present_timing.active && image->timing_request.serial)
++      wsi_swapchain_present_timing_notify_completion(&chain->base, image->timing_request.serial,
++                                                     os_time_get_nano(), &image->base);
++
+    if (image->present_id) {
+       mtx_lock(&chain->present_progress_mutex);
+       if (image->present_id > chain->present_id) {
+-- 
+2.47.3
+

@@ -24,8 +24,10 @@ FORK_URL="https://github.com/zenithblue-oss/panvk-kbase-android.git"
 FORK_COMMIT="5b87b74d3e2580d5816e7f2c629f6f016a462f28"   # "RC3-lowmem"
 EXPECTED_SERIES=144                                       # 1+4+10+1+2+2+124
 WORKDIR="${WORKDIR:-mesa-full}"
-# directory holding my 0001..0020 patches (from the research bundle):
-FIXES_DIR="${FIXES_DIR:?set FIXES_DIR to .../research/patches/mesa}"
+# directory holding my 0001..0020 patches. Defaults to the copy committed
+# next to this script; override to point at the research bundle if you prefer.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FIXES_DIR="${FIXES_DIR:-$SCRIPT_DIR/patches/mesa}"
 
 # --- 1. upstream base -----------------------------------------------------
 if [ ! -d "$WORKDIR/.git" ]; then

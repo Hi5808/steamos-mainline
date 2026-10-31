@@ -1,0 +1,31 @@
+From 1c72ff4b0fef7d7b461725c8cb023c0caa0d1ba2 Mon Sep 17 00:00:00 2001
+From: Grok Bot <bot@local>
+Date: Sat, 17 Oct 2026 00:38:48 -1000
+Subject: [PATCH 07/13] panvk/csf: mark BASE_INSTANCE dirty for the indirect
+ TES draw in gpu_prerast_tess
+
+prepare_vs_desc() asserts BASE_INSTANCE is dirty for indirect draws (it
+derives desc_repeat_count from it); the nested TES draw is indirect but
+only re-dirtied VS state.
+---
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 1733fa3..505e1c2 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -5233,6 +5233,10 @@ gpu_prerast_tess(struct panvk_cmd_buffer *cmdbuf,
+          cmdbuf->state.gfx.vs.shader = tes;
+          gfx_state_set_dirty(cmdbuf, VS);
+          gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
++         /* out is an indirect draw; prepare_vs_desc() relies on
++          * BASE_INSTANCE being dirty for those, like panvk_cmd_draw(). */
++         if (out.indirect.buffer_dev_addr)
++            gfx_state_set_dirty(cmdbuf, BASE_INSTANCE);
+          ok &= prepare_descs(cmdbuf, &out) == VK_SUCCESS &&
+                gpu_prerast_vs(cmdbuf, &out, tes, prerast_arena, poly_mode,
+                               false, PANVK_CSF_BARRIER_WAIT, 0);
+-- 
+2.47.3
+

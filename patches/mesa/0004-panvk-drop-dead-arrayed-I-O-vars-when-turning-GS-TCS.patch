@@ -1,0 +1,44 @@
+From 8a4d08d487ab5083c69aca6495564d7a77a88028 Mon Sep 17 00:00:00 2001
+From: Grok Bot <bot@local>
+Date: Sat, 17 Oct 2026 00:18:28 -1000
+Subject: [PATCH 04/13] panvk: drop dead arrayed I/O vars when turning GS/TCS
+ into compute kernels
+
+---
+ src/panfrost/vulkan/panvk_vX_shader.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index dba2db5..be96a9a 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -2218,6 +2218,14 @@ panvk_gpu_prerast_lower_gs(nir_shader *nir,
+    nir_shader_intrinsics_pass(nir, panvk_gs_lower_intr, nir_metadata_none,
+                               &s);
+ 
++   /* The GS becomes a compute kernel: its arrayed I/O variables (e.g. compact
++    * gl_ClipDistance[] inputs, float[3][2]) are dead now and are invalid
++    * declarations in a compute shader (nir_validate validate_var_decl).
++    * DCE first: leftover unused derefs still count as uses. */
++   nir_opt_dce(nir);
++   nir_remove_dead_variables(nir, nir_var_shader_in | nir_var_shader_out,
++                             NULL);
++
+    nir->info.stage = MESA_SHADER_COMPUTE;
+    memset(&nir->info.cs, 0, sizeof(nir->info.cs));
+    nir->info.workgroup_size[0] = 1;
+@@ -3759,6 +3767,11 @@ panvk_compile_shader(struct panvk_device *dev,
+                panvk_lower_gpu_prerast_sysval, nir_metadata_control_flow,
+                NULL);
+ 
++      /* Same as the GS kernel: drop now-dead arrayed I/O variables. */
++      nir_opt_dce(nir);
++      nir_remove_dead_variables(nir, nir_var_shader_in | nir_var_shader_out,
++                                NULL);
++
+       nir->info.stage = MESA_SHADER_COMPUTE;
+       memset(&nir->info.cs, 0, sizeof(nir->info.cs));
+       nir->info.workgroup_size[0] = t->out_patch_size;
+-- 
+2.47.3
+

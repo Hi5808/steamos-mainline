@@ -1,0 +1,118 @@
+From f144ee72228b5e7cf57d3a2b31233c133bf1ca29 Mon Sep 17 00:00:00 2001
+From: Grok Bot <bot@local>
+Date: Sat, 17 Oct 2026 00:53:10 -1000
+Subject: [PATCH 11/13] panvk: make gl_ViewportIndex readable in the fragment
+ shader
+
+When the last pre-raster stage writes ViewportIndex, the gpu_prerast
+VS/TES/GS passthroughs consume it (viewport transform, scissor planes,
+per-viewport runs) and never write it as a HW varying, so a FS reading
+gl_ViewportIndex/SV_ViewportArrayIndex got 0. Write it as a flat int to
+an otherwise unused slot (VARYING_SLOT_FOGC) and point the FS input
+there.
+---
+ src/panfrost/vulkan/panvk_vX_shader.c | 46 ++++++++++++++++++++++++++-
+ 1 file changed, 45 insertions(+), 1 deletion(-)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 73f810f..56b611e 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -445,6 +445,12 @@ panvk_get_spirv_options(UNUSED struct vk_physical_device *vk_pdev,
+  */
+ #define PANVK_VARYING_SLOT_CULL_RAW0 VARYING_SLOT_BOUNDING_BOX0
+ #define PANVK_VARYING_SLOT_CULL_RAW1 VARYING_SLOT_BOUNDING_BOX1
++/* ViewportIndex never reaches the HW varyings (the gpu_prerast
++ * passthroughs consume it), so a FS reading gl_ViewportIndex gets it as a
++ * flat int in this otherwise unused (legacy GL fog) slot.
++ */
++#define PANVK_VARYING_SLOT_VP_INDEX VARYING_SLOT_FOGC
++
+ #define PANVK_VARYING_BIT_CULL_RAW                                             \
+    (BITFIELD64_BIT(PANVK_VARYING_SLOT_CULL_RAW0) |                             \
+     BITFIELD64_BIT(PANVK_VARYING_SLOT_CULL_RAW1))
+@@ -812,6 +818,29 @@ panvk_lower_clip_cull_fs(nir_shader *nir, uint64_t prev_outputs,
+                        nir_metadata_none);
+ }
+ 
++/* gl_ViewportIndex in the FS: read the flat copy the passthrough wrote. */
++static bool
++panvk_lower_fs_viewport_index(nir_shader *nir, uint64_t prev_outputs)
++{
++   if (!(prev_outputs & BITFIELD64_BIT(PANVK_VARYING_SLOT_VP_INDEX)))
++      return false;
++
++   bool progress = false;
++   nir_foreach_shader_in_variable(var, nir) {
++      if (var->data.location != VARYING_SLOT_VIEWPORT)
++         continue;
++      var->data.location = PANVK_VARYING_SLOT_VP_INDEX;
++      var->data.interpolation = INTERP_MODE_FLAT;
++      progress = true;
++   }
++   if (progress) {
++      nir->info.inputs_read &= ~VARYING_BIT_VIEWPORT;
++      nir->info.inputs_read |= BITFIELD64_BIT(PANVK_VARYING_SLOT_VP_INDEX);
++   }
++   return nir_progress(progress, nir_shader_get_entrypoint(nir),
++                       nir_metadata_all);
++}
++
+ static void
+ panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
+                      nir_shader *nir,
+@@ -1494,8 +1523,13 @@ panvk_gpu_prerast_vs_vp_passthrough_nir(
+                           .num_slots = 1});
+    }
+    panvk_prerast_store_clip(&b, planes, scissor_loc, idx++);
++   nir_store_output(&b, vp_index, nir_imm_int(&b, 0), .base = idx++,
++                    .write_mask = 0x1, .src_type = nir_type_int32,
++                    .io_semantics = {.location = PANVK_VARYING_SLOT_VP_INDEX,
++                                     .num_slots = 1});
+    b.shader->info.outputs_written =
+       (outputs & ~VARYING_BIT_VIEWPORT) | BITFIELD64_BIT(scissor_loc) |
++      BITFIELD64_BIT(PANVK_VARYING_SLOT_VP_INDEX) |
+       (add_prim_id ? VARYING_BIT_PRIMITIVE_ID : 0);
+    b.shader->num_outputs = idx;
+    return b.shader;
+@@ -2511,11 +2545,19 @@ panvk_gpu_prerast_gs_passthrough_nir(const nir_shader_compiler_options *options,
+ 
+    if (planes)
+       panvk_prerast_store_clip(&b, planes, scissor_loc, idx++);
++   if (vp_index)
++      nir_store_output(&b, vp_index, nir_imm_int(&b, 0), .base = idx++,
++                       .write_mask = 0x1, .src_type = nir_type_int32,
++                       .io_semantics = {.location = PANVK_VARYING_SLOT_VP_INDEX,
++                                        .num_slots = 1});
+ 
+    b.shader->info.outputs_written =
+       gs->outputs_written & ~VARYING_BIT_VIEWPORT;
+    if (planes)
+       b.shader->info.outputs_written |= BITFIELD64_BIT(scissor_loc);
++   if (vp_index)
++      b.shader->info.outputs_written |=
++         BITFIELD64_BIT(PANVK_VARYING_SLOT_VP_INDEX);
+    b.shader->num_outputs = idx;
+    return b.shader;
+ }
+@@ -4022,7 +4064,8 @@ panvk_compile_shader(struct panvk_device *dev,
+       uint64_t prev_dist_outputs =
+          VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1 |
+          VARYING_BIT_CULL_DIST0 | VARYING_BIT_CULL_DIST1 |
+-         PANVK_VARYING_BIT_CULL_RAW;
++         PANVK_VARYING_BIT_CULL_RAW |
++         BITFIELD64_BIT(PANVK_VARYING_SLOT_VP_INDEX);
+       if (vs_varying_layout) {
+          prev_dist_outputs = 0;
+          for (unsigned i = 0; i < vs_varying_layout->count; i++) {
+@@ -4034,6 +4077,7 @@ panvk_compile_shader(struct panvk_device *dev,
+       }
+       NIR_PASS(_, nir, panvk_lower_clip_cull_fs, prev_dist_outputs,
+                scissor_loc);
++      NIR_PASS(_, nir, panvk_lower_fs_viewport_index, prev_dist_outputs);
+ 
+       /* We need to lower input attachments before we lower descriptors */
+       NIR_PASS(_, nir, panvk_per_arch(nir_lower_input_attachment_loads),
+-- 
+2.47.3
+

@@ -1,0 +1,42 @@
+From 964e4f2a5caf2eac164c9d5e1651564ef15363f2 Mon Sep 17 00:00:00 2001
+From: Abraham Taketa <abraham@localhost>
+Date: Sat, 17 Oct 2026 09:51:50 -1000
+Subject: [PATCH] panvk: route out-of-bounds software index fetches to the OOB
+ sink
+
+A NULL index buffer is bound as dev_addr 0x1000 with a zero range so the
+v10+ hardware IDVS path relies on its bounds check. The software vertex
+pull used by GPU pre-rasterization (stream output emulation) clamped OOB
+elements to 0 but still loaded element 0 from 0x1000, which is unmapped:
+TRANSLATION_FAULT at VA 0x1000 and CS_BUS_FAULT on kbase, a hang in
+test_index_buffer_edge_case_stream_output. Load from PAN_SHADER_OOB_ADDRESS
+instead when the element is out of bounds.
+---
+ src/panfrost/vulkan/panvk_vX_shader.c | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 56b611e..d3b87d2 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -956,8 +956,15 @@ panvk_poly_load_raw_vertex_id(nir_builder *b, nir_def *id)
+          .align_mul = 4);
+       nir_def *oob = nir_uge(b, id, range);
+       nir_def *el_id = nir_bcsel(b, oob, nir_imm_int(b, 0), id);
+-      nir_def *addr = nir_iadd(
+-         b, index_buffer, nir_u2u64(b, nir_imul(b, el_id, index_size)));
++      /* An out-of-bounds element must not be fetched from the index buffer:
++       * a NULL index buffer is bound as dev_addr 0x1000 with a zero range
++       * (see CmdBindIndexBuffer2), so element 0 is unmapped. Route OOB
++       * fetches to the OOB sink address, which reads as zero.
++       */
++      nir_def *addr = nir_bcsel(
++         b, oob, nir_imm_int64(b, PAN_SHADER_OOB_ADDRESS),
++         nir_iadd(b, index_buffer,
++                  nir_u2u64(b, nir_imul(b, el_id, index_size))));
+       nir_def *el8;
+       nir_def *el_rest;
+       nir_if *is8 = nir_push_if(b, nir_ieq_imm(b, index_size, 1));
+-- 
+2.47.3
+

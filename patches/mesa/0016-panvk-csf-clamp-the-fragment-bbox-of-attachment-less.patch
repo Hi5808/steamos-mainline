@@ -1,0 +1,167 @@
+From 1304ba23db9e13269af2a39104286f44e934e338 Mon Sep 17 00:00:00 2001
+From: Grok Bot <bot@local>
+Date: Sat, 17 Oct 2026 02:53:03 -1000
+Subject: [PATCH] panvk/csf: clamp the fragment bbox of attachment-less passes
+ to the drawn area
+
+---
+ src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c |  4 +
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c   | 73 +++++++++++++++++--
+ src/panfrost/vulkan/panvk_cmd_draw.h          | 10 +++
+ src/panfrost/vulkan/panvk_vX_cmd_draw.c       |  4 +
+ 4 files changed, 86 insertions(+), 5 deletions(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+index c949e1d..b84bae4 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+@@ -1218,6 +1218,10 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
+    if (commandBufferCount == 0)
+       return;
+ 
++   /* Draws recorded in secondaries are not seen by the primary's
++    * attachment-less fragment bbox tracking. */
++   primary->state.gfx.render.draw_bbox_unknown = true;
++
+    /* Write out any pending seqno changes to registers before calling
+     * secondary command buffers. */
+    flush_sync_points(primary);
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 87137ad..2dc160e 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -3028,6 +3028,57 @@ get_tiler_flags_override(const struct panvk_draw_info *draw)
+ 
+ static VkResult split_render_ctx(struct panvk_cmd_buffer *cmdbuf);
+ 
++static void
++track_draw_bbox(struct panvk_cmd_buffer *cmdbuf)
++{
++   struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
++   const struct vk_dynamic_graphics_state *dyns = &cmdbuf->vk.dynamic_graphics_state;
++
++   if (render->bound_attachments || render->draw_bbox_unknown)
++      return;
++
++   const struct pan_fb_bbox ra = render->fb.layout.render_area_px;
++   const uint32_t n = MAX2(dyns->vp.viewport_count, dyns->vp.scissor_count);
++
++   for (uint32_t i = 0; i < MAX2(n, 1); i++) {
++      int minx = ra.min_x, miny = ra.min_y, maxx = ra.max_x, maxy = ra.max_y;
++
++      if (i < dyns->vp.viewport_count) {
++         const VkViewport *vp = &dyns->vp.viewports[i];
++         float x0 = vp->x, x1 = vp->x + vp->width;
++         float y0 = MIN2(vp->y, vp->y + vp->height);
++         float y1 = MAX2(vp->y, vp->y + vp->height);
++         minx = MAX2(minx, (int)floorf(x0));
++         miny = MAX2(miny, (int)floorf(y0));
++         maxx = MIN2(maxx, (int)ceilf(x1));
++         maxy = MIN2(maxy, (int)ceilf(y1));
++      }
++      if (i < dyns->vp.scissor_count) {
++         const VkRect2D *sc = &dyns->vp.scissors[i];
++         minx = MAX2(minx, sc->offset.x);
++         miny = MAX2(miny, sc->offset.y);
++         maxx = MIN2(maxx, (int)((int64_t)sc->offset.x + sc->extent.width));
++         maxy = MIN2(maxy, (int)((int64_t)sc->offset.y + sc->extent.height));
++      }
++      if (maxx < minx || maxy < miny)
++         continue;
++
++      struct pan_fb_bbox box = {
++         .min_x = CLAMP(minx, 0, UINT16_MAX), .min_y = CLAMP(miny, 0, UINT16_MAX),
++         .max_x = CLAMP(maxx, 0, UINT16_MAX), .max_y = CLAMP(maxy, 0, UINT16_MAX),
++      };
++      if (!render->draw_bbox_valid) {
++         render->draw_bbox_px = box;
++         render->draw_bbox_valid = true;
++      } else {
++         render->draw_bbox_px.min_x = MIN2(render->draw_bbox_px.min_x, box.min_x);
++         render->draw_bbox_px.min_y = MIN2(render->draw_bbox_px.min_y, box.min_y);
++         render->draw_bbox_px.max_x = MAX2(render->draw_bbox_px.max_x, box.max_x);
++         render->draw_bbox_px.max_y = MAX2(render->draw_bbox_px.max_y, box.max_y);
++      }
++   }
++}
++
+ static VkResult
+ prepare_draw(struct panvk_cmd_buffer *cmdbuf,
+              const struct panvk_draw_info *draw)
+@@ -3154,6 +3205,7 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf,
+ 
+       prepare_vp(cmdbuf);
+       prepare_tiler_primitive_size(cmdbuf, draw);
++      track_draw_bbox(cmdbuf);
+    }
+ 
+    clear_dirty_after_draw(cmdbuf);
+@@ -7019,13 +7071,24 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
+ #if PAN_ARCH >= 14
+       cs_emit_static_fragment_state(b, cmdbuf);
+ #else
+-      const struct pan_fb_layout *fb = &cmdbuf->state.gfx.render.fb.layout;
++      const struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
++      const struct pan_fb_layout *fb = &render->fb.layout;
++      struct pan_fb_bbox frag_bbox = fb->tiling_area_px;
++
++      /* Attachment-less pass: nothing is loaded or stored, only the draws'
++       * side effects matter, so only walk the tiles they can touch. */
++      if (!render->bound_attachments && !render->draw_bbox_unknown &&
++          cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
++         struct pan_fb_bbox db = render->draw_bbox_valid
++            ? pan_fb_bbox_align(render->draw_bbox_px, 64, 64)
++            : pan_fb_bbox_from_xywh(frag_bbox.min_x, frag_bbox.min_y, 1, 1);
++         frag_bbox = pan_fb_bbox_clamp(db, frag_bbox);
++      }
++
+       cs_move32_to(b, cs_sr_reg32(b, FRAGMENT, BBOX_MIN),
+-                   pack_32_2x16(fb->tiling_area_px.min_x,
+-                                fb->tiling_area_px.min_y));
++                   pack_32_2x16(frag_bbox.min_x, frag_bbox.min_y));
+       cs_move32_to(b, cs_sr_reg32(b, FRAGMENT, BBOX_MAX),
+-                   pack_32_2x16(fb->tiling_area_px.max_x,
+-                                fb->tiling_area_px.max_y));
++                   pack_32_2x16(frag_bbox.max_x, frag_bbox.max_y));
+ #endif
+    }
+ 
+diff --git a/src/panfrost/vulkan/panvk_cmd_draw.h b/src/panfrost/vulkan/panvk_cmd_draw.h
+index f9c03a5..0f3bf41 100644
+--- a/src/panfrost/vulkan/panvk_cmd_draw.h
++++ b/src/panfrost/vulkan/panvk_cmd_draw.h
+@@ -58,6 +58,16 @@ struct panvk_rendering_state {
+    enum u_tristate first_provoking_vertex;
+ 
+    enum vk_rp_attachment_flags bound_attachments;
++
++   /* Attachment-less passes take the render area from the app, and
++    * vkd3d-proton passes maxFramebufferWidth/Height/Layers there. Track the
++    * union of the draws' viewport/scissor boxes so the fragment job does not
++    * walk 32768x32768 x layers empty tiles (GPU job timeout).
++    */
++   struct pan_fb_bbox draw_bbox_px;
++   bool draw_bbox_valid;
++   bool draw_bbox_unknown;
++
+    struct {
+       struct panvk_image_view *iviews[MAX_RTS];
+       /* If non-null, preload_iviews[i] overrides iviews[i] for preloads. */
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+index 85c5563..4c0c0a1 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+@@ -593,6 +593,10 @@ panvk_per_arch(cmd_init_render_state)(struct panvk_cmd_buffer *cmdbuf,
+    memset(&render->s_attachment, 0, sizeof(render->s_attachment));
+    memset(&render->fb, 0, sizeof(render->fb));
+    render->bound_attachments = 0;
++   render->draw_bbox_valid = false;
++   render->draw_bbox_unknown =
++      (pRenderingInfo->flags &
++       (VK_RENDERING_RESUMING_BIT | VK_RENDERING_SUSPENDING_BIT)) != 0;
+ 
+    const VkMultisampledRenderToSingleSampledInfoEXT *ms2ss_info =
+       vk_find_struct_const(pRenderingInfo,
+-- 
+2.47.3
+

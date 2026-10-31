@@ -1,0 +1,1600 @@
+From de2237b7697ead8d0796757b02a8eda869749460 Mon Sep 17 00:00:00 2001
+From: Grok Bot <bot@local>
+Date: Fri, 16 Oct 2026 23:31:47 -1000
+Subject: [PATCH 01/20] panvk: fix depth-bounds FS robustness state
+ (DEVICE_DEFAULT hit UNREACHABLE)
+
+---
+ src/panfrost/vulkan/panvk_vX_shader.c | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 263cf13..f21b612 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -4814,7 +4814,15 @@ panvk_per_arch(create_depth_bounds_fs)(struct panvk_device *dev)
+       "panvk-depth-bounds-fs");
+    b.shader->info.internal = true;
+ 
+-   const struct vk_pipeline_robustness_state rs = {0};
++   /* {0} is VK_PIPELINE_ROBUSTNESS_*_DEVICE_DEFAULT, which the address-format
++    * helpers treat as unreachable: device creation asserted with depthBounds
++    * enabled (DXVK). Internal shader, no robustness needed. */
++   const struct vk_pipeline_robustness_state rs = {
++      .images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
++      .storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
++      .uniform_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
++      .vertex_inputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
++   };
+    struct vk_shader_compile_info info = {
+       .stage = MESA_SHADER_FRAGMENT,
+       .nir = b.shader,
+-- 
+2.47.3
+
+
+From 19cfc8b34acc18546492192abe5582b02e1f92b0 Mon Sep 17 00:00:00 2001
+From: Grok Bot <bot@local>
+Date: Fri, 16 Oct 2026 23:45:47 -1000
+Subject: [PATCH 02/20] panvk: gpu_prerast VS-output lowering adds CF, don't
+ preserve CF metadata
+
+---
+ src/panfrost/vulkan/panvk_vX_shader.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index f21b612..e7a404e 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -1031,8 +1031,9 @@ panvk_gpu_prerast_lower_vs_before_gs_intr(nir_builder *b,
+ static bool
+ panvk_gpu_prerast_lower_vs_outputs(nir_shader *vs)
+ {
++   /* The callback wraps each store in nir_push_if, so CF metadata is lost. */
+    return nir_shader_intrinsics_pass(vs, panvk_gpu_prerast_lower_vs_before_gs_intr,
+-                                     nir_metadata_control_flow, NULL);
++                                     nir_metadata_none, NULL);
+ }
+ 
+ /* Output slot types seen by the lowered VS, so the passthrough stores each
+-- 
+2.47.3
+
+
+From 256c5fd3998369397cf5d31b084915be2c53ee85 Mon Sep 17 00:00:00 2001
+From: Grok Bot <bot@local>
+Date: Fri, 16 Oct 2026 23:52:28 -1000
+Subject: [PATCH 03/20] panvk: only run pan_nir_lower_mediump_io on VS/FS
+
+---
+ src/panfrost/vulkan/panvk_vX_shader.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index e7a404e..dba2db5 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -2911,7 +2911,11 @@ panvk_lower_nir_io(nir_shader *nir)
+     */
+    NIR_PASS(_, nir, nir_opt_constant_folding);
+ 
+-   pan_nir_lower_mediump_io(nir);
++   /* Only VS/FS varyings are linked through the mediump path; GS/TCS/TES
++    * (gpu_prerast) hit the "Unsupported shader" assert. */
++   if (nir->info.stage == MESA_SHADER_VERTEX ||
++       nir->info.stage == MESA_SHADER_FRAGMENT)
++      pan_nir_lower_mediump_io(nir);
+ }
+ 
+ static VkResult
+-- 
+2.47.3
+
+
+From 8a4d08d487ab5083c69aca6495564d7a77a88028 Mon Sep 17 00:00:00 2001
+From: Grok Bot <bot@local>
+Date: Sat, 17 Oct 2026 00:18:28 -1000
+Subject: [PATCH 04/20] panvk: drop dead arrayed I/O vars when turning GS/TCS
+ into compute kernels
+
+---
+ src/panfrost/vulkan/panvk_vX_shader.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index dba2db5..be96a9a 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -2218,6 +2218,14 @@ panvk_gpu_prerast_lower_gs(nir_shader *nir,
+    nir_shader_intrinsics_pass(nir, panvk_gs_lower_intr, nir_metadata_none,
+                               &s);
+ 
++   /* The GS becomes a compute kernel: its arrayed I/O variables (e.g. compact
++    * gl_ClipDistance[] inputs, float[3][2]) are dead now and are invalid
++    * declarations in a compute shader (nir_validate validate_var_decl).
++    * DCE first: leftover unused derefs still count as uses. */
++   nir_opt_dce(nir);
++   nir_remove_dead_variables(nir, nir_var_shader_in | nir_var_shader_out,
++                             NULL);
++
+    nir->info.stage = MESA_SHADER_COMPUTE;
+    memset(&nir->info.cs, 0, sizeof(nir->info.cs));
+    nir->info.workgroup_size[0] = 1;
+@@ -3759,6 +3767,11 @@ panvk_compile_shader(struct panvk_device *dev,
+                panvk_lower_gpu_prerast_sysval, nir_metadata_control_flow,
+                NULL);
+ 
++      /* Same as the GS kernel: drop now-dead arrayed I/O variables. */
++      nir_opt_dce(nir);
++      nir_remove_dead_variables(nir, nir_var_shader_in | nir_var_shader_out,
++                                NULL);
++
+       nir->info.stage = MESA_SHADER_COMPUTE;
+       memset(&nir->info.cs, 0, sizeof(nir->info.cs));
+       nir->info.workgroup_size[0] = t->out_patch_size;
+-- 
+2.47.3
+
+
+From d93bf5ddf03404bb766ff2c45fa470f143bc3ba5 Mon Sep 17 00:00:00 2001
+From: Grok Bot <bot@local>
+Date: Sat, 17 Oct 2026 00:26:27 -1000
+Subject: [PATCH 05/20] panvk: DCE before dropping dead TES inputs so compact
+ arrayed vars don't survive the TES->VS switch
+
+---
+ src/panfrost/vulkan/panvk_vX_shader.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index be96a9a..3ab608e 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -949,6 +949,10 @@ panvk_lower_tes(nir_shader *nir, struct panvk_gpu_prerast_tess_info *t)
+ 
+    NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in, glsl_type_size, 0);
+    NIR_PASS(_, nir, nir_opt_constant_folding);
++   /* The TES becomes a VS below; arrayed compact inputs such as
++    * gl_ClipDistance[][] are invalid there. DCE the dead derefs first,
++    * otherwise nir_remove_dead_variables still sees them as uses. */
++   NIR_PASS(_, nir, nir_opt_dce);
+    NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_shader_in, NULL);
+    NIR_PASS(_, nir, panvk_tess_lower);
+    /* PointMode may be set only on the TCS. poly_nir_lower_tes() then emits
+-- 
+2.47.3
+
+
+From 055b5aec21bb0ec1511373c3aa615ebf0dd77aab Mon Sep 17 00:00:00 2001
+From: Grok Bot <bot@local>
+Date: Sat, 17 Oct 2026 00:37:04 -1000
+Subject: [PATCH 06/20] panvk: pack GS clip/cull outputs and remap GS/TCS
+ clip/cull inputs to the packed record layout
+
+VS/TES outputs are repacked into clip0/clip1 (clip only) and cull0/cull1
+(cull only), but the GS/TCS read their inputs in the merged layout from
+nir_merge_clip_cull_distance_vars (cull[i] at merged index nclip + i), and
+the GS wrote its outputs in the merged layout with unwritten lanes that
+the passthrough VS forwarded as whole vec4s. Pack GS outputs at every
+EmitVertex, remap merged-layout per-vertex input loads to the packed
+slots, run the cull-flag lowering on the GS passthrough VS, and pass the
+GS clip count to the XFB gather.
+---
+ src/panfrost/vulkan/panvk_vX_shader.c | 230 ++++++++++++++++++++++----
+ 1 file changed, 197 insertions(+), 33 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 3ab608e..e0b5d76 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -513,6 +513,54 @@ panvk_create_dist_var(nir_shader *nir, nir_variable_mode mode,
+    return var;
+ }
+ 
++/* Store the clip/cull distances as panvk's packed layout: clip0/clip1 hold
++ * clip distances only (unused lanes 1.0), cull0/cull1 hold cull distances
++ * only (unused lanes 0.0). The FS lowering, the cull-flag lowering and the
++ * gpu_prerast record consumers all expect this layout.
++ */
++static void
++panvk_store_packed_dists(nir_builder *b, const struct panvk_dist_elem clip[8],
++                         const struct panvk_dist_elem cull[8], unsigned nclip,
++                         unsigned ncull, nir_variable *outs[4])
++{
++   nir_def *clip_v[8], *cull_v[8];
++   for (unsigned i = 0; i < 8; i++) {
++      clip_v[i] = i < nclip && clip[i].var
++                     ? nir_load_array_var_imm(b, clip[i].var, clip[i].idx)
++                     : nir_imm_float(b, 1.0f);
++      cull_v[i] =
++         i < ncull && cull[i].var
++            ? nir_load_array_var_imm(b, cull[i].var, cull[i].idx)
++            : nir_imm_float(b, 0.0f);
++   }
++
++   for (unsigned i = 0; i < 4; i++) {
++      if (outs[i])
++         nir_store_var(b, outs[i],
++                       nir_vec(b, i < 2 ? &clip_v[(i % 2) * 4]
++                                        : &cull_v[(i % 2) * 4], 4),
++                       0xf);
++   }
++}
++
++static void
++panvk_create_packed_dist_outputs(nir_shader *nir, unsigned nclip,
++                                 unsigned ncull, nir_variable *outs[4])
++{
++   outs[0] = nclip ? panvk_create_dist_var(nir, nir_var_shader_out,
++                                           VARYING_SLOT_CLIP_DIST0, "clip0")
++                   : NULL;
++   outs[1] = nclip > 4 ? panvk_create_dist_var(nir, nir_var_shader_out,
++                                               VARYING_SLOT_CLIP_DIST1, "clip1")
++                       : NULL;
++   outs[2] = ncull ? panvk_create_dist_var(nir, nir_var_shader_out,
++                                           VARYING_SLOT_CULL_DIST0, "cull0")
++                   : NULL;
++   outs[3] = ncull > 4 ? panvk_create_dist_var(nir, nir_var_shader_out,
++                                               VARYING_SLOT_CULL_DIST1, "cull1")
++                       : NULL;
++}
++
+ static bool
+ panvk_lower_clip_cull_vs(nir_shader *nir)
+ {
+@@ -526,46 +574,151 @@ panvk_lower_clip_cull_vs(nir_shader *nir)
+ 
+    nir_builder b =
+       nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(nir)));
+-   nir_def *clip_v[8], *cull_v[8];
+-   for (unsigned i = 0; i < 8; i++) {
+-      clip_v[i] = i < nclip && clip[i].var
+-                     ? nir_load_array_var_imm(&b, clip[i].var, clip[i].idx)
+-                     : nir_imm_float(&b, 1.0f);
+-      cull_v[i] =
+-         i < ncull && cull[i].var
+-            ? nir_load_array_var_imm(&b, cull[i].var, cull[i].idx)
+-            : nir_imm_float(&b, 0.0f);
++   nir_variable *outs[4];
++   panvk_create_packed_dist_outputs(nir, nclip, ncull, outs);
++   panvk_store_packed_dists(&b, clip, cull, nclip, ncull, outs);
++   panvk_dist_vars_to_temp(nir, clip, cull);
++
++   return nir_progress(true, nir_shader_get_entrypoint(nir),
++                       nir_metadata_none);
++}
++
++/* Same packing for a GS, at every EmitVertex: the outputs were lowered to
++ * temporaries, so the real output vars hold the vertex's values right before
++ * the emit. Without this the GS records keep the merged clip+cull layout
++ * with unwritten lanes, which the passthrough VS forwards as garbage.
++ */
++static bool
++panvk_lower_clip_cull_gs(nir_shader *nir)
++{
++   struct panvk_dist_elem clip[8], cull[8];
++   if (!panvk_collect_dist_vars(nir, nir_var_shader_out, clip, cull))
++      return false;
++
++   const unsigned nclip = nir->info.clip_distance_array_size;
++   const unsigned ncull = nir->info.cull_distance_array_size;
++   assert(nclip <= 8 && ncull <= 8);
++
++   nir_variable *outs[4];
++   panvk_create_packed_dist_outputs(nir, nclip, ncull, outs);
++
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   nir_builder b = nir_builder_create(impl);
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr_safe(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         if (intr->intrinsic != nir_intrinsic_emit_vertex &&
++             intr->intrinsic != nir_intrinsic_emit_vertex_with_counter)
++            continue;
++         b.cursor = nir_before_instr(instr);
++         panvk_store_packed_dists(&b, clip, cull, nclip, ncull, outs);
++      }
+    }
+ 
+    panvk_dist_vars_to_temp(nir, clip, cull);
++   return nir_progress(true, impl, nir_metadata_none);
++}
+ 
+-   if (nclip) {
+-      nir_store_var(&b,
+-                    panvk_create_dist_var(nir, nir_var_shader_out,
+-                                          VARYING_SLOT_CLIP_DIST0, "clip0"),
+-                    nir_vec(&b, &clip_v[0], 4), 0xf);
+-   }
+-   if (nclip > 4) {
+-      nir_store_var(&b,
+-                    panvk_create_dist_var(nir, nir_var_shader_out,
+-                                          VARYING_SLOT_CLIP_DIST1, "clip1"),
+-                    nir_vec(&b, &clip_v[4], 4), 0xf);
++/* GS/TCS inputs come from VS/TES records in the packed layout above, but the
++ * consumer's NIR (nir_merge_clip_cull_distance_vars) addresses them in the
++ * merged layout, with cull[i] at merged index nclip_in + i. Returns nclip_in
++ * as seen by the consumer.
++ */
++static unsigned
++panvk_dist_inputs_nclip(nir_shader *nir)
++{
++   nir_variable *vars[2] = {NULL};
++   unsigned n = 0;
++   nir_foreach_shader_in_variable(var, nir) {
++      if (!var->data.compact ||
++          (var->data.location != VARYING_SLOT_CLIP_DIST0 &&
++           var->data.location != VARYING_SLOT_CLIP_DIST1))
++         continue;
++      if (n < 2)
++         vars[n] = var;
++      n++;
+    }
+-   if (ncull) {
+-      nir_store_var(&b,
+-                    panvk_create_dist_var(nir, nir_var_shader_out,
+-                                          VARYING_SLOT_CULL_DIST0, "cull0"),
+-                    nir_vec(&b, &cull_v[0], 4), 0xf);
++   if (n == 0)
++      return 8;
++
++   if (n == 2) {
++      /* The cull var sits right after the clip var. */
++      nir_variable *c = vars[0], *k = vars[1];
++      unsigned c_off = (c->data.location - VARYING_SLOT_CLIP_DIST0) * 4 +
++                       c->data.location_frac;
++      unsigned k_off = (k->data.location - VARYING_SLOT_CLIP_DIST0) * 4 +
++                       k->data.location_frac;
++      return MAX2(c_off, k_off);
+    }
+-   if (ncull > 4) {
+-      nir_store_var(&b,
+-                    panvk_create_dist_var(nir, nir_var_shader_out,
+-                                          VARYING_SLOT_CULL_DIST1, "cull1"),
+-                    nir_vec(&b, &cull_v[4], 4), 0xf);
++
++   /* A single merged var: clip-only or cull-only. The merge pass leaves no
++    * marker, so go by the declared name (glslang "gl_CullDistance", DXVK
++    * "cull_distances"); default to clip.
++    */
++   const struct glsl_type *t = vars[0]->type;
++   if (nir_is_arrayed_io(vars[0], nir->info.stage))
++      t = glsl_get_array_element(t);
++   const char *name = vars[0]->name;
++   if (name && (strstr(name, "Cull") || strstr(name, "cull")))
++      return 0;
++   return glsl_get_length(t);
++}
++
++static bool
++panvk_remap_dist_inputs_intr(nir_builder *b, nir_intrinsic_instr *intr,
++                             void *data)
++{
++   const unsigned nclip = *(const unsigned *)data;
++   if (intr->intrinsic != nir_intrinsic_load_per_vertex_input)
++      return false;
++
++   nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
++   if (sem.location != VARYING_SLOT_CLIP_DIST0 &&
++       sem.location != VARYING_SLOT_CLIP_DIST1)
++      return false;
++
++   nir_src *off = nir_get_io_offset_src(intr);
++   if (!nir_src_is_const(*off))
++      return false;
++
++   const unsigned e0 =
++      (sem.location - VARYING_SLOT_CLIP_DIST0 + nir_src_as_uint(*off)) * 4 +
++      nir_intrinsic_component(intr);
++   const unsigned ncomp = intr->def.num_components;
++   if (e0 + ncomp <= nclip)
++      return false;
++
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def *comps[4];
++   for (unsigned c = 0; c < ncomp; c++) {
++      const unsigned e = e0 + c;
++      const bool is_cull = e >= nclip;
++      const unsigned d = is_cull ? e - nclip : e;
++      nir_intrinsic_instr *ld =
++         nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
++      ld->num_components = 1;
++      ld->def.num_components = 1;
++      nir_io_semantics nsem = sem;
++      nsem.location = (is_cull ? VARYING_SLOT_CULL_DIST0
++                               : VARYING_SLOT_CLIP_DIST0) + d / 4;
++      nsem.num_slots = 1;
++      nir_intrinsic_set_io_semantics(ld, nsem);
++      nir_intrinsic_set_component(ld, d % 4);
++      nir_builder_instr_insert(b, &ld->instr);
++      nir_src_rewrite(nir_get_io_offset_src(ld), nir_imm_int(b, 0));
++      comps[c] = &ld->def;
+    }
++   nir_def_replace(&intr->def, nir_vec(b, comps, ncomp));
++   return true;
++}
+ 
+-   return nir_progress(true, nir_shader_get_entrypoint(nir),
+-                       nir_metadata_none);
++static bool
++panvk_remap_dist_inputs(nir_shader *nir, unsigned nclip)
++{
++   return nir_shader_intrinsics_pass(nir, panvk_remap_dist_inputs_intr,
++                                     nir_metadata_control_flow, &nclip);
+ }
+ 
+ static bool
+@@ -650,6 +803,8 @@ panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
+    if (nir->info.stage == MESA_SHADER_VERTEX ||
+        nir->info.stage == MESA_SHADER_TESS_EVAL)
+       NIR_PASS(_, nir, panvk_lower_clip_cull_vs);
++   else if (nir->info.stage == MESA_SHADER_GEOMETRY)
++      NIR_PASS(_, nir, panvk_lower_clip_cull_gs);
+ 
+ #if PAN_ARCH < 9
+    /* This needs to be done just after the io_to_temporaries pass, because we
+@@ -3673,11 +3828,13 @@ panvk_compile_shader(struct panvk_device *dev,
+       shader->gpu_prerast.io.abi_version = PANVK_GPU_PRERAST_ABI_VERSION;
+       shader->gpu_prerast.has_side_effects = nir->info.writes_memory;
+ 
++      const unsigned nclip_in = panvk_dist_inputs_nclip(nir);
+       panvk_lower_nir(dev, nir, info->set_layout_count, info->set_layouts,
+                       info->robustness, state, &shader->desc_info, false);
+       nir_assign_io_var_locations(nir, nir_var_shader_out);
+       panvk_lower_nir_io(nir);
+       NIR_PASS(_, nir, nir_opt_constant_folding);
++      NIR_PASS(_, nir, panvk_remap_dist_inputs, nclip_in);
+       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+ 
+       gs->outputs_written = nir->info.outputs_written;
+@@ -3687,7 +3844,8 @@ panvk_compile_shader(struct panvk_device *dev,
+       if (gs->xfb)
+          gs->record_stride += 16;
+       panvk_gpu_prerast_gather_xfb(&shader->gpu_prerast.xfb, nir->xfb_info,
+-                                   gs->outputs_written, 0);
++                                   gs->outputs_written,
++                                   nir->info.clip_distance_array_size);
+       gs->max_vertices = MAX2(nir->info.gs.vertices_out, 1);
+       gs->index_stride = ALIGN_POT(2 * gs->max_vertices, 4);
+       gs->invocations = MAX2(nir->info.gs.invocations, 1);
+@@ -3708,6 +3866,10 @@ panvk_compile_shader(struct panvk_device *dev,
+       panvk_lower_nir(dev, pt_nir, info->set_layout_count, info->set_layouts,
+                       info->robustness, state, &pt_desc_info, false);
+       NIR_PASS(_, pt_nir, nir_opt_constant_folding);
++      if (pt_nir->info.outputs_written &
++          (VARYING_BIT_CULL_DIST0 | VARYING_BIT_CULL_DIST1))
++         nir_shader_intrinsics_pass(pt_nir, panvk_lower_cull_dist_flags_intr,
++                                    nir_metadata_control_flow, NULL);
+       struct pan_varying_layout pt_layout;
+       pan_varying_collect_formats(&pt_layout, pt_nir, inputs.gpu_id);
+       pan_build_varying_layout_compact(&pt_layout, pt_nir, inputs.gpu_id);
+@@ -3748,10 +3910,12 @@ panvk_compile_shader(struct panvk_device *dev,
+ 
+       shader->gpu_prerast.has_side_effects = nir->info.writes_memory;
+ 
++      const unsigned nclip_in = panvk_dist_inputs_nclip(nir);
+       NIR_PASS(_, nir, nir_lower_var_copies);
+       NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
+                glsl_type_size, 0);
+       NIR_PASS(_, nir, nir_opt_constant_folding);
++      NIR_PASS(_, nir, panvk_remap_dist_inputs, nclip_in);
+       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+ 
+       panvk_tess_record_info(t, nir);
+-- 
+2.47.3
+
+
+From 1c72ff4b0fef7d7b461725c8cb023c0caa0d1ba2 Mon Sep 17 00:00:00 2001
+From: Grok Bot <bot@local>
+Date: Sat, 17 Oct 2026 00:38:48 -1000
+Subject: [PATCH 07/20] panvk/csf: mark BASE_INSTANCE dirty for the indirect
+ TES draw in gpu_prerast_tess
+
+prepare_vs_desc() asserts BASE_INSTANCE is dirty for indirect draws (it
+derives desc_repeat_count from it); the nested TES draw is indirect but
+only re-dirtied VS state.
+---
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 1733fa3..505e1c2 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -5233,6 +5233,10 @@ gpu_prerast_tess(struct panvk_cmd_buffer *cmdbuf,
+          cmdbuf->state.gfx.vs.shader = tes;
+          gfx_state_set_dirty(cmdbuf, VS);
+          gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
++         /* out is an indirect draw; prepare_vs_desc() relies on
++          * BASE_INSTANCE being dirty for those, like panvk_cmd_draw(). */
++         if (out.indirect.buffer_dev_addr)
++            gfx_state_set_dirty(cmdbuf, BASE_INSTANCE);
+          ok &= prepare_descs(cmdbuf, &out) == VK_SUCCESS &&
+                gpu_prerast_vs(cmdbuf, &out, tes, prerast_arena, poly_mode,
+                               false, PANVK_CSF_BARRIER_WAIT, 0);
+-- 
+2.47.3
+
+
+From cc29184954f28738d004d997d9e7270b9518018a Mon Sep 17 00:00:00 2001
+From: Grok Bot <bot@local>
+Date: Sat, 17 Oct 2026 00:38:48 -1000
+Subject: [PATCH 08/20] panvk: keep PSIZ/LAYER/VIEWPORT/PRIMITIVE_ID scalar in
+ the gpu_prerast passthrough VS
+
+The generic passthrough stored every record slot as a vec4, so a TES
+gl_PointSize reached nir_lower_point_size as a vec4 (assert
+psiz->num_components == 1). Match the GS/VP passthroughs.
+---
+ src/panfrost/vulkan/panvk_vX_shader.c | 21 +++++++++++++++++++--
+ 1 file changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index e0b5d76..d242eeb 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -1351,11 +1351,28 @@ panvk_gpu_prerast_passthrough_nir(const nir_shader *source, uint64_t outputs,
+ 
+        unsigned slot = util_bitcount64(outputs & BITFIELD64_MASK(location));
+        nir_def *addr = nir_iadd_imm(&b, record, slot * 16);
+-       nir_def *value = nir_load_global(&b, 4, 32, addr, .align_mul = 16);
++       /* Scalar sysval outputs stay scalar; nir_lower_point_size and the
++        * IDVS position/psiz/layer packing expect one component. */
++       unsigned ncomp = 4;
+        nir_alu_type type = t->type[location] ? t->type[location]
+                                              : nir_type_float32;
++       switch (location) {
++       case VARYING_SLOT_PSIZ:
++          ncomp = 1;
++          type = nir_type_float32;
++          break;
++       case VARYING_SLOT_LAYER:
++       case VARYING_SLOT_VIEWPORT:
++       case VARYING_SLOT_PRIMITIVE_ID:
++          ncomp = 1;
++          type = nir_type_int32;
++          break;
++       default:
++          break;
++       }
++       nir_def *value = nir_load_global(&b, ncomp, 32, addr, .align_mul = 16);
+        nir_store_output(&b, value, nir_imm_int(&b, 0), .base = layout_idx,
+-                        .write_mask = 0xf,
++                        .write_mask = BITFIELD_MASK(ncomp),
+                         .src_type = type,
+                         .io_semantics = { .location = location, .num_slots = 1 });
+     }
+-- 
+2.47.3
+
+
+From f8efd007b9ecc898f851f2a8cdbcc84fe665f9e7 Mon Sep 17 00:00:00 2001
+From: Grok Bot <bot@local>
+Date: Sat, 17 Oct 2026 00:43:30 -1000
+Subject: [PATCH 09/20] panvk: give the FS the raw cull distances; build
+ remapped GS/TCS clip/cull loads with the builder
+
+The CULL_DIST varyings carry interpolated is-negative flags for the FS
+cull test, so a FS reading gl_CullDistance got 0.0. VS/TES/GS now also
+write the raw cull vec4s to two panvk-internal slots (BOUNDING_BOX0/1,
+which never reach a FS otherwise), and the FS lowering reads those.
+
+Also construct the remapped per-vertex input loads with
+nir_load_per_vertex_input instead of cloning the instruction, which left
+stale use-list entries (nir_validate nr_tagged_srcs).
+---
+ src/panfrost/vulkan/panvk_vX_shader.c | 62 +++++++++++++++++++--------
+ 1 file changed, 45 insertions(+), 17 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index d242eeb..47b815b 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -438,6 +438,17 @@ panvk_get_spirv_options(UNUSED struct vk_physical_device *vk_pdev,
+ 
+ #define PANVK_CULL_ALL_NEGATIVE_MIN (1.0f - 1.0f / 65536.0f)
+ 
++/* The CULL_DIST slots carry interpolated "is negative" flags for the FS
++ * cull test, so the raw cull distances a FS may read travel in two extra
++ * panvk-internal slots (only ever VS/TES/GS outputs and FS inputs here;
++ * other drivers reuse these slots internally the same way).
++ */
++#define PANVK_VARYING_SLOT_CULL_RAW0 VARYING_SLOT_BOUNDING_BOX0
++#define PANVK_VARYING_SLOT_CULL_RAW1 VARYING_SLOT_BOUNDING_BOX1
++#define PANVK_VARYING_BIT_CULL_RAW                                             \
++   (BITFIELD64_BIT(PANVK_VARYING_SLOT_CULL_RAW0) |                             \
++    BITFIELD64_BIT(PANVK_VARYING_SLOT_CULL_RAW1))
++
+ struct panvk_dist_elem {
+    nir_variable *var;
+    unsigned idx;
+@@ -521,7 +532,7 @@ panvk_create_dist_var(nir_shader *nir, nir_variable_mode mode,
+ static void
+ panvk_store_packed_dists(nir_builder *b, const struct panvk_dist_elem clip[8],
+                          const struct panvk_dist_elem cull[8], unsigned nclip,
+-                         unsigned ncull, nir_variable *outs[4])
++                         unsigned ncull, nir_variable *outs[6])
+ {
+    nir_def *clip_v[8], *cull_v[8];
+    for (unsigned i = 0; i < 8; i++) {
+@@ -534,7 +545,7 @@ panvk_store_packed_dists(nir_builder *b, const struct panvk_dist_elem clip[8],
+             : nir_imm_float(b, 0.0f);
+    }
+ 
+-   for (unsigned i = 0; i < 4; i++) {
++   for (unsigned i = 0; i < 6; i++) {
+       if (outs[i])
+          nir_store_var(b, outs[i],
+                        nir_vec(b, i < 2 ? &clip_v[(i % 2) * 4]
+@@ -545,7 +556,7 @@ panvk_store_packed_dists(nir_builder *b, const struct panvk_dist_elem clip[8],
+ 
+ static void
+ panvk_create_packed_dist_outputs(nir_shader *nir, unsigned nclip,
+-                                 unsigned ncull, nir_variable *outs[4])
++                                 unsigned ncull, nir_variable *outs[6])
+ {
+    outs[0] = nclip ? panvk_create_dist_var(nir, nir_var_shader_out,
+                                            VARYING_SLOT_CLIP_DIST0, "clip0")
+@@ -559,6 +570,14 @@ panvk_create_packed_dist_outputs(nir_shader *nir, unsigned nclip,
+    outs[3] = ncull > 4 ? panvk_create_dist_var(nir, nir_var_shader_out,
+                                                VARYING_SLOT_CULL_DIST1, "cull1")
+                        : NULL;
++   outs[4] = ncull ? panvk_create_dist_var(nir, nir_var_shader_out,
++                                           PANVK_VARYING_SLOT_CULL_RAW0,
++                                           "cull_raw0")
++                   : NULL;
++   outs[5] = ncull > 4 ? panvk_create_dist_var(nir, nir_var_shader_out,
++                                               PANVK_VARYING_SLOT_CULL_RAW1,
++                                               "cull_raw1")
++                       : NULL;
+ }
+ 
+ static bool
+@@ -574,7 +593,7 @@ panvk_lower_clip_cull_vs(nir_shader *nir)
+ 
+    nir_builder b =
+       nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(nir)));
+-   nir_variable *outs[4];
++   nir_variable *outs[6];
+    panvk_create_packed_dist_outputs(nir, nclip, ncull, outs);
+    panvk_store_packed_dists(&b, clip, cull, nclip, ncull, outs);
+    panvk_dist_vars_to_temp(nir, clip, cull);
+@@ -599,7 +618,7 @@ panvk_lower_clip_cull_gs(nir_shader *nir)
+    const unsigned ncull = nir->info.cull_distance_array_size;
+    assert(nclip <= 8 && ncull <= 8);
+ 
+-   nir_variable *outs[4];
++   nir_variable *outs[6];
+    panvk_create_packed_dist_outputs(nir, nclip, ncull, outs);
+ 
+    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+@@ -696,19 +715,14 @@ panvk_remap_dist_inputs_intr(nir_builder *b, nir_intrinsic_instr *intr,
+       const unsigned e = e0 + c;
+       const bool is_cull = e >= nclip;
+       const unsigned d = is_cull ? e - nclip : e;
+-      nir_intrinsic_instr *ld =
+-         nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
+-      ld->num_components = 1;
+-      ld->def.num_components = 1;
+       nir_io_semantics nsem = sem;
+       nsem.location = (is_cull ? VARYING_SLOT_CULL_DIST0
+                                : VARYING_SLOT_CLIP_DIST0) + d / 4;
+       nsem.num_slots = 1;
+-      nir_intrinsic_set_io_semantics(ld, nsem);
+-      nir_intrinsic_set_component(ld, d % 4);
+-      nir_builder_instr_insert(b, &ld->instr);
+-      nir_src_rewrite(nir_get_io_offset_src(ld), nir_imm_int(b, 0));
+-      comps[c] = &ld->def;
++      comps[c] = nir_load_per_vertex_input(
++         b, 1, intr->def.bit_size, intr->src[0].ssa, nir_imm_int(b, 0),
++         .base = nir_intrinsic_base(intr), .component = d % 4,
++         .dest_type = nir_intrinsic_dest_type(intr), .io_semantics = nsem);
+    }
+    nir_def_replace(&intr->def, nir_vec(b, comps, ncomp));
+    return true;
+@@ -766,6 +780,18 @@ panvk_lower_clip_cull_fs(nir_shader *nir, uint64_t prev_outputs,
+       kill = nir_ior(&b, kill, nir_bany(&b, nir_flt_imm(&b, v, 0.0)));
+    }
+ 
++   nir_def *raw[2] = {NULL};
++   for (unsigned i = 0; i < 2; i++) {
++      const gl_varying_slot loc = PANVK_VARYING_SLOT_CULL_RAW0 + i;
++      if (!(prev_outputs & BITFIELD64_BIT(loc)) ||
++          !(old_cull[i * 4].var || old_cull[i * 4 + 1].var ||
++            old_cull[i * 4 + 2].var || old_cull[i * 4 + 3].var))
++         continue;
++      raw[i] = nir_load_var(
++         &b, panvk_create_dist_var(nir, nir_var_shader_in, loc,
++                                   i ? "cull_raw1" : "cull_raw0"));
++   }
++
+    for (unsigned i = 0; i < 8; i++) {
+       if (old_clip[i].var) {
+          nir_def *v = vals[i / 4] ? nir_channel(&b, vals[i / 4], i % 4)
+@@ -773,8 +799,9 @@ panvk_lower_clip_cull_fs(nir_shader *nir, uint64_t prev_outputs,
+          nir_store_array_var_imm(&b, old_clip[i].var, old_clip[i].idx, v, 1);
+       }
+       if (old_cull[i].var) {
+-         nir_store_array_var_imm(&b, old_cull[i].var, old_cull[i].idx,
+-                                 nir_imm_float(&b, 0.0f), 1);
++         nir_def *v = raw[i / 4] ? nir_channel(&b, raw[i / 4], i % 4)
++                                 : nir_imm_float(&b, 0.0f);
++         nir_store_array_var_imm(&b, old_cull[i].var, old_cull[i].idx, v, 1);
+       }
+    }
+ 
+@@ -3991,7 +4018,8 @@ panvk_compile_shader(struct panvk_device *dev,
+ 
+       uint64_t prev_dist_outputs =
+          VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1 |
+-         VARYING_BIT_CULL_DIST0 | VARYING_BIT_CULL_DIST1;
++         VARYING_BIT_CULL_DIST0 | VARYING_BIT_CULL_DIST1 |
++         PANVK_VARYING_BIT_CULL_RAW;
+       if (vs_varying_layout) {
+          prev_dist_outputs = 0;
+          for (unsigned i = 0; i < vs_varying_layout->count; i++) {
+-- 
+2.47.3
+
+
+From 778956f4fd1310bbc37efd6c395361dc5b8289fd Mon Sep 17 00:00:00 2001
+From: Grok Bot <bot@local>
+Date: Sat, 17 Oct 2026 00:52:25 -1000
+Subject: [PATCH 10/20] panvk: drop xfb_info when turning the GS into a compute
+ kernel
+
+nir_validate requires xfb_info only on VS/TES/GS; the GS kernel kept it
+(asserting builds abort in every transform_feedback case with a GS
+kernel). The XFB layout was already gathered into gpu_prerast.xfb.
+---
+ src/panfrost/vulkan/panvk_vX_shader.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 47b815b..73f810f 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -2429,6 +2429,9 @@ panvk_gpu_prerast_lower_gs(nir_shader *nir,
+    nir_remove_dead_variables(nir, nir_var_shader_in | nir_var_shader_out,
+                              NULL);
+ 
++   /* XFB was gathered into gpu_prerast.xfb already; a compute shader must
++    * not carry xfb_info (nir_validate). */
++   nir->xfb_info = NULL;
+    nir->info.stage = MESA_SHADER_COMPUTE;
+    memset(&nir->info.cs, 0, sizeof(nir->info.cs));
+    nir->info.workgroup_size[0] = 1;
+-- 
+2.47.3
+
+
+From f144ee72228b5e7cf57d3a2b31233c133bf1ca29 Mon Sep 17 00:00:00 2001
+From: Grok Bot <bot@local>
+Date: Sat, 17 Oct 2026 00:53:10 -1000
+Subject: [PATCH 11/20] panvk: make gl_ViewportIndex readable in the fragment
+ shader
+
+When the last pre-raster stage writes ViewportIndex, the gpu_prerast
+VS/TES/GS passthroughs consume it (viewport transform, scissor planes,
+per-viewport runs) and never write it as a HW varying, so a FS reading
+gl_ViewportIndex/SV_ViewportArrayIndex got 0. Write it as a flat int to
+an otherwise unused slot (VARYING_SLOT_FOGC) and point the FS input
+there.
+---
+ src/panfrost/vulkan/panvk_vX_shader.c | 46 ++++++++++++++++++++++++++-
+ 1 file changed, 45 insertions(+), 1 deletion(-)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 73f810f..56b611e 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -445,6 +445,12 @@ panvk_get_spirv_options(UNUSED struct vk_physical_device *vk_pdev,
+  */
+ #define PANVK_VARYING_SLOT_CULL_RAW0 VARYING_SLOT_BOUNDING_BOX0
+ #define PANVK_VARYING_SLOT_CULL_RAW1 VARYING_SLOT_BOUNDING_BOX1
++/* ViewportIndex never reaches the HW varyings (the gpu_prerast
++ * passthroughs consume it), so a FS reading gl_ViewportIndex gets it as a
++ * flat int in this otherwise unused (legacy GL fog) slot.
++ */
++#define PANVK_VARYING_SLOT_VP_INDEX VARYING_SLOT_FOGC
++
+ #define PANVK_VARYING_BIT_CULL_RAW                                             \
+    (BITFIELD64_BIT(PANVK_VARYING_SLOT_CULL_RAW0) |                             \
+     BITFIELD64_BIT(PANVK_VARYING_SLOT_CULL_RAW1))
+@@ -812,6 +818,29 @@ panvk_lower_clip_cull_fs(nir_shader *nir, uint64_t prev_outputs,
+                        nir_metadata_none);
+ }
+ 
++/* gl_ViewportIndex in the FS: read the flat copy the passthrough wrote. */
++static bool
++panvk_lower_fs_viewport_index(nir_shader *nir, uint64_t prev_outputs)
++{
++   if (!(prev_outputs & BITFIELD64_BIT(PANVK_VARYING_SLOT_VP_INDEX)))
++      return false;
++
++   bool progress = false;
++   nir_foreach_shader_in_variable(var, nir) {
++      if (var->data.location != VARYING_SLOT_VIEWPORT)
++         continue;
++      var->data.location = PANVK_VARYING_SLOT_VP_INDEX;
++      var->data.interpolation = INTERP_MODE_FLAT;
++      progress = true;
++   }
++   if (progress) {
++      nir->info.inputs_read &= ~VARYING_BIT_VIEWPORT;
++      nir->info.inputs_read |= BITFIELD64_BIT(PANVK_VARYING_SLOT_VP_INDEX);
++   }
++   return nir_progress(progress, nir_shader_get_entrypoint(nir),
++                       nir_metadata_all);
++}
++
+ static void
+ panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
+                      nir_shader *nir,
+@@ -1494,8 +1523,13 @@ panvk_gpu_prerast_vs_vp_passthrough_nir(
+                           .num_slots = 1});
+    }
+    panvk_prerast_store_clip(&b, planes, scissor_loc, idx++);
++   nir_store_output(&b, vp_index, nir_imm_int(&b, 0), .base = idx++,
++                    .write_mask = 0x1, .src_type = nir_type_int32,
++                    .io_semantics = {.location = PANVK_VARYING_SLOT_VP_INDEX,
++                                     .num_slots = 1});
+    b.shader->info.outputs_written =
+       (outputs & ~VARYING_BIT_VIEWPORT) | BITFIELD64_BIT(scissor_loc) |
++      BITFIELD64_BIT(PANVK_VARYING_SLOT_VP_INDEX) |
+       (add_prim_id ? VARYING_BIT_PRIMITIVE_ID : 0);
+    b.shader->num_outputs = idx;
+    return b.shader;
+@@ -2511,11 +2545,19 @@ panvk_gpu_prerast_gs_passthrough_nir(const nir_shader_compiler_options *options,
+ 
+    if (planes)
+       panvk_prerast_store_clip(&b, planes, scissor_loc, idx++);
++   if (vp_index)
++      nir_store_output(&b, vp_index, nir_imm_int(&b, 0), .base = idx++,
++                       .write_mask = 0x1, .src_type = nir_type_int32,
++                       .io_semantics = {.location = PANVK_VARYING_SLOT_VP_INDEX,
++                                        .num_slots = 1});
+ 
+    b.shader->info.outputs_written =
+       gs->outputs_written & ~VARYING_BIT_VIEWPORT;
+    if (planes)
+       b.shader->info.outputs_written |= BITFIELD64_BIT(scissor_loc);
++   if (vp_index)
++      b.shader->info.outputs_written |=
++         BITFIELD64_BIT(PANVK_VARYING_SLOT_VP_INDEX);
+    b.shader->num_outputs = idx;
+    return b.shader;
+ }
+@@ -4022,7 +4064,8 @@ panvk_compile_shader(struct panvk_device *dev,
+       uint64_t prev_dist_outputs =
+          VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1 |
+          VARYING_BIT_CULL_DIST0 | VARYING_BIT_CULL_DIST1 |
+-         PANVK_VARYING_BIT_CULL_RAW;
++         PANVK_VARYING_BIT_CULL_RAW |
++         BITFIELD64_BIT(PANVK_VARYING_SLOT_VP_INDEX);
+       if (vs_varying_layout) {
+          prev_dist_outputs = 0;
+          for (unsigned i = 0; i < vs_varying_layout->count; i++) {
+@@ -4034,6 +4077,7 @@ panvk_compile_shader(struct panvk_device *dev,
+       }
+       NIR_PASS(_, nir, panvk_lower_clip_cull_fs, prev_dist_outputs,
+                scissor_loc);
++      NIR_PASS(_, nir, panvk_lower_fs_viewport_index, prev_dist_outputs);
+ 
+       /* We need to lower input attachments before we lower descriptors */
+       NIR_PASS(_, nir, panvk_per_arch(nir_lower_input_attachment_loads),
+-- 
+2.47.3
+
+
+From af71cfcd9b9deab933b97e17c64a18ba0e2eedea Mon Sep 17 00:00:00 2001
+From: Grok Bot <bot@local>
+Date: Sat, 17 Oct 2026 00:55:00 -1000
+Subject: [PATCH 12/20] panvk/csf: round vertex buffer sizes down to whole
+ strides
+
+Vulkan treats a vertex attribute as out of bounds once offset + size
+exceeds vertexBufferRangeSize - (vertexBufferRangeSize % stride); the HW
+only checks the byte size, so a vertex straddling the end of the range
+returned partial data instead of (0,0,0,1) under robustBufferAccess2.
+---
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 505e1c2..87137ad 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -395,9 +395,19 @@ prepare_vs_driver_set(struct panvk_cmd_buffer *cmdbuf, uint32_t repeat_count)
+          const bool nulldesc = (vb->address == 0 && vb->size == 0);
+ 
+          if ((vi->bindings_valid & BITFIELD_BIT(i)) && !nulldesc) {
++            /* Vulkan: an attribute is out of bounds once it crosses
++             * size - (size % stride), so a vertex straddling the end of
++             * the range must read as (0,0,0,1). The HW only bounds-checks
++             * against the byte size, so round the size down to whole
++             * strides.
++             */
++            const uint32_t vb_stride = dyns->vi_binding_strides[i];
++            uint32_t size = vb->size;
++            if (vb_stride)
++               size -= size % vb_stride;
+             pan_cast_and_pack(&descs[vb_offset + i], BUFFER, cfg) {
+                cfg.address = vb->address;
+-               cfg.size = vb->size;
++               cfg.size = size;
+             }
+          } else {
+             /* Write a NullDescriptor and rely on OOB behavior */
+-- 
+2.47.3
+
+
+From d5e258e8b151357827b8bea270fd28e167cf391f Mon Sep 17 00:00:00 2001
+From: Grok Bot <bot@local>
+Date: Sat, 17 Oct 2026 00:59:08 -1000
+Subject: [PATCH 13/20] panvk/csf: gpu_prerast barriers: COMPUTE as producer,
+ keep tiler self-wait when waited on
+
+A VS that writes memory runs as a gpu_prerast compute kernel on the
+COMPUTE subqueue, but a barrier with a pre-raster source stage only
+waited on the vertex/tiler subqueue, so later reads could see stale VS
+storage writes. Add COMPUTE to the source subqueues in that case.
+
+Inside a render pass the tiler subqueue self-wait is dropped, but since
+gpu_prerast also makes COMPUTE a consumer of pre-raster stages, COMPUTE
+can wait on the tiler subqueue, whose sync object was then signalled
+without waiting for its jobs (emit_barrier_csf asserts wait_sb_mask).
+Keep the self-wait when another subqueue waits on the tiler subqueue.
+---
+ src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c | 29 +++++++++++++++++--
+ 1 file changed, 26 insertions(+), 3 deletions(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+index 61fe19f..c949e1d 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+@@ -392,6 +392,19 @@ add_execution_dependency(uint32_t wait_masks[static PANVK_SUBQUEUE_COUNT],
+                       VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT)))
+       dst_subqueues |= BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE);
+ 
++   /* ...and a producer: storage writes from a lowered VS/TCS/TES/GS land
++    * on the COMPUTE subqueue, so a barrier whose source is one of those
++    * stages must wait for it too. */
++   if (gpu_prerast &&
++       (src_stages & (VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
++                      VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
++                      VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
++                      VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
++                      VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
++                      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
++                      VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT)))
++      src_subqueues |= BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE);
++
+    const bool dst_host = dst_stages & VK_PIPELINE_STAGE_2_HOST_BIT;
+ 
+    /* nothing to wait */
+@@ -538,10 +551,20 @@ collect_cs_deps(struct panvk_cmd_buffer *cmdbuf, const VkDependencyInfo *info,
+          assert(!(wait_masks[i] & BITFIELD_BIT(PANVK_SUBQUEUE_FRAGMENT)));
+ 
+       /* skip the tiler subqueue self-wait because we use the same
+-       * scoreboard slot for the idvs jobs
++       * scoreboard slot for the idvs jobs, unless another subqueue waits
++       * on it (gpu_prerast makes COMPUTE a consumer of the pre-raster
++       * stages): the tiler subqueue then has to wait for its own work
++       * before signalling its sync object.
+        */
+-      wait_masks[PANVK_SUBQUEUE_VERTEX_TILER] &=
+-         ~BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER);
++      bool vt_waited = false;
++      for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
++         if (i != PANVK_SUBQUEUE_VERTEX_TILER &&
++             (wait_masks[i] & BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER)))
++            vt_waited = true;
++      }
++      if (!vt_waited)
++         wait_masks[PANVK_SUBQUEUE_VERTEX_TILER] &=
++            ~BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER);
+    }
+ 
+    for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+-- 
+2.47.3
+
+
+From b2e12f7092cd6154c29d702ecc63026c44716f9d Mon Sep 17 00:00:00 2001
+From: Grok Bot <bot@local>
+Date: Sat, 17 Oct 2026 01:41:11 -1000
+Subject: [PATCH 14/20] wsi/x11: report present timing completions on the sw
+ (XPutImage/MIT-SHM) path
+
+---
+ src/vulkan/wsi/wsi_common_x11.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/vulkan/wsi/wsi_common_x11.c b/src/vulkan/wsi/wsi_common_x11.c
+index eb1801f..7a7ac22 100644
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -2002,6 +2002,14 @@ x11_present_to_x11_sw(struct x11_swapchain *chain, uint32_t image_index)
+    free(err);
+    free(geom);
+ 
++   /* The sw path has no PresentCompleteNotify, so x11_present_complete() never
++    * runs. Report present timing here (the copy has been flushed to the server)
++    * or a client that enabled VK_EXT_present_timing never gets its requests back
++    * (vkd3d-proton fills its ID correlation list and stops presenting). */
++   if (chain->base.present_timing.active && image->timing_request.serial)
++      wsi_swapchain_present_timing_notify_completion(&chain->base, image->timing_request.serial,
++                                                     os_time_get_nano(), &image->base);
++
+    if (image->present_id) {
+       mtx_lock(&chain->present_progress_mutex);
+       if (image->present_id > chain->present_id) {
+-- 
+2.47.3
+
+
+From 95a35d6279669d77d096f655c69515da9a1fc13b Mon Sep 17 00:00:00 2001
+From: Grok Bot <bot@local>
+Date: Sat, 17 Oct 2026 02:49:49 -1000
+Subject: [PATCH 15/20] panvk/csf: accept VK_PIPELINE_STAGE_2_NONE in
+ CmdWriteTimestamp2
+
+---
+ src/panfrost/vulkan/csf/panvk_vX_cmd_query.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_query.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_query.c
+index 15d15b3..d3cdae4 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_query.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_query.c
+@@ -1319,6 +1319,13 @@ panvk_per_arch(CmdWriteTimestamp2)(VkCommandBuffer commandBuffer,
+    VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
+ 
++   /* Synchronization2 allows VK_PIPELINE_STAGE_2_NONE here (vkd3d-proton uses
++    * it to pre-initialize timestamp query heaps). It has no stage to wait on,
++    * so treat it like TOP_OF_PIPE instead of tripping the single-stage assert
++    * (or producing an empty subqueue mask in release builds). */
++   if (stage == VK_PIPELINE_STAGE_2_NONE)
++      stage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
++
+    panvk_cmd_write_timestamp_query(cmd, stage, pool, query);
+ }
+ 
+-- 
+2.47.3
+
+
+From 1304ba23db9e13269af2a39104286f44e934e338 Mon Sep 17 00:00:00 2001
+From: Grok Bot <bot@local>
+Date: Sat, 17 Oct 2026 02:53:03 -1000
+Subject: [PATCH 16/20] panvk/csf: clamp the fragment bbox of attachment-less
+ passes to the drawn area
+
+---
+ src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c |  4 +
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c   | 73 +++++++++++++++++--
+ src/panfrost/vulkan/panvk_cmd_draw.h          | 10 +++
+ src/panfrost/vulkan/panvk_vX_cmd_draw.c       |  4 +
+ 4 files changed, 86 insertions(+), 5 deletions(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+index c949e1d..b84bae4 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+@@ -1218,6 +1218,10 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
+    if (commandBufferCount == 0)
+       return;
+ 
++   /* Draws recorded in secondaries are not seen by the primary's
++    * attachment-less fragment bbox tracking. */
++   primary->state.gfx.render.draw_bbox_unknown = true;
++
+    /* Write out any pending seqno changes to registers before calling
+     * secondary command buffers. */
+    flush_sync_points(primary);
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 87137ad..2dc160e 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -3028,6 +3028,57 @@ get_tiler_flags_override(const struct panvk_draw_info *draw)
+ 
+ static VkResult split_render_ctx(struct panvk_cmd_buffer *cmdbuf);
+ 
++static void
++track_draw_bbox(struct panvk_cmd_buffer *cmdbuf)
++{
++   struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
++   const struct vk_dynamic_graphics_state *dyns = &cmdbuf->vk.dynamic_graphics_state;
++
++   if (render->bound_attachments || render->draw_bbox_unknown)
++      return;
++
++   const struct pan_fb_bbox ra = render->fb.layout.render_area_px;
++   const uint32_t n = MAX2(dyns->vp.viewport_count, dyns->vp.scissor_count);
++
++   for (uint32_t i = 0; i < MAX2(n, 1); i++) {
++      int minx = ra.min_x, miny = ra.min_y, maxx = ra.max_x, maxy = ra.max_y;
++
++      if (i < dyns->vp.viewport_count) {
++         const VkViewport *vp = &dyns->vp.viewports[i];
++         float x0 = vp->x, x1 = vp->x + vp->width;
++         float y0 = MIN2(vp->y, vp->y + vp->height);
++         float y1 = MAX2(vp->y, vp->y + vp->height);
++         minx = MAX2(minx, (int)floorf(x0));
++         miny = MAX2(miny, (int)floorf(y0));
++         maxx = MIN2(maxx, (int)ceilf(x1));
++         maxy = MIN2(maxy, (int)ceilf(y1));
++      }
++      if (i < dyns->vp.scissor_count) {
++         const VkRect2D *sc = &dyns->vp.scissors[i];
++         minx = MAX2(minx, sc->offset.x);
++         miny = MAX2(miny, sc->offset.y);
++         maxx = MIN2(maxx, (int)((int64_t)sc->offset.x + sc->extent.width));
++         maxy = MIN2(maxy, (int)((int64_t)sc->offset.y + sc->extent.height));
++      }
++      if (maxx < minx || maxy < miny)
++         continue;
++
++      struct pan_fb_bbox box = {
++         .min_x = CLAMP(minx, 0, UINT16_MAX), .min_y = CLAMP(miny, 0, UINT16_MAX),
++         .max_x = CLAMP(maxx, 0, UINT16_MAX), .max_y = CLAMP(maxy, 0, UINT16_MAX),
++      };
++      if (!render->draw_bbox_valid) {
++         render->draw_bbox_px = box;
++         render->draw_bbox_valid = true;
++      } else {
++         render->draw_bbox_px.min_x = MIN2(render->draw_bbox_px.min_x, box.min_x);
++         render->draw_bbox_px.min_y = MIN2(render->draw_bbox_px.min_y, box.min_y);
++         render->draw_bbox_px.max_x = MAX2(render->draw_bbox_px.max_x, box.max_x);
++         render->draw_bbox_px.max_y = MAX2(render->draw_bbox_px.max_y, box.max_y);
++      }
++   }
++}
++
+ static VkResult
+ prepare_draw(struct panvk_cmd_buffer *cmdbuf,
+              const struct panvk_draw_info *draw)
+@@ -3154,6 +3205,7 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf,
+ 
+       prepare_vp(cmdbuf);
+       prepare_tiler_primitive_size(cmdbuf, draw);
++      track_draw_bbox(cmdbuf);
+    }
+ 
+    clear_dirty_after_draw(cmdbuf);
+@@ -7019,13 +7071,24 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
+ #if PAN_ARCH >= 14
+       cs_emit_static_fragment_state(b, cmdbuf);
+ #else
+-      const struct pan_fb_layout *fb = &cmdbuf->state.gfx.render.fb.layout;
++      const struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
++      const struct pan_fb_layout *fb = &render->fb.layout;
++      struct pan_fb_bbox frag_bbox = fb->tiling_area_px;
++
++      /* Attachment-less pass: nothing is loaded or stored, only the draws'
++       * side effects matter, so only walk the tiles they can touch. */
++      if (!render->bound_attachments && !render->draw_bbox_unknown &&
++          cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
++         struct pan_fb_bbox db = render->draw_bbox_valid
++            ? pan_fb_bbox_align(render->draw_bbox_px, 64, 64)
++            : pan_fb_bbox_from_xywh(frag_bbox.min_x, frag_bbox.min_y, 1, 1);
++         frag_bbox = pan_fb_bbox_clamp(db, frag_bbox);
++      }
++
+       cs_move32_to(b, cs_sr_reg32(b, FRAGMENT, BBOX_MIN),
+-                   pack_32_2x16(fb->tiling_area_px.min_x,
+-                                fb->tiling_area_px.min_y));
++                   pack_32_2x16(frag_bbox.min_x, frag_bbox.min_y));
+       cs_move32_to(b, cs_sr_reg32(b, FRAGMENT, BBOX_MAX),
+-                   pack_32_2x16(fb->tiling_area_px.max_x,
+-                                fb->tiling_area_px.max_y));
++                   pack_32_2x16(frag_bbox.max_x, frag_bbox.max_y));
+ #endif
+    }
+ 
+diff --git a/src/panfrost/vulkan/panvk_cmd_draw.h b/src/panfrost/vulkan/panvk_cmd_draw.h
+index f9c03a5..0f3bf41 100644
+--- a/src/panfrost/vulkan/panvk_cmd_draw.h
++++ b/src/panfrost/vulkan/panvk_cmd_draw.h
+@@ -58,6 +58,16 @@ struct panvk_rendering_state {
+    enum u_tristate first_provoking_vertex;
+ 
+    enum vk_rp_attachment_flags bound_attachments;
++
++   /* Attachment-less passes take the render area from the app, and
++    * vkd3d-proton passes maxFramebufferWidth/Height/Layers there. Track the
++    * union of the draws' viewport/scissor boxes so the fragment job does not
++    * walk 32768x32768 x layers empty tiles (GPU job timeout).
++    */
++   struct pan_fb_bbox draw_bbox_px;
++   bool draw_bbox_valid;
++   bool draw_bbox_unknown;
++
+    struct {
+       struct panvk_image_view *iviews[MAX_RTS];
+       /* If non-null, preload_iviews[i] overrides iviews[i] for preloads. */
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+index 85c5563..4c0c0a1 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+@@ -593,6 +593,10 @@ panvk_per_arch(cmd_init_render_state)(struct panvk_cmd_buffer *cmdbuf,
+    memset(&render->s_attachment, 0, sizeof(render->s_attachment));
+    memset(&render->fb, 0, sizeof(render->fb));
+    render->bound_attachments = 0;
++   render->draw_bbox_valid = false;
++   render->draw_bbox_unknown =
++      (pRenderingInfo->flags &
++       (VK_RENDERING_RESUMING_BIT | VK_RENDERING_SUSPENDING_BIT)) != 0;
+ 
+    const VkMultisampledRenderToSingleSampledInfoEXT *ms2ss_info =
+       vk_find_struct_const(pRenderingInfo,
+-- 
+2.47.3
+
+
+From 512908d8c6e429c1422b7d950de24f81c9d40f72 Mon Sep 17 00:00:00 2001
+From: Grok Bot <bot@local>
+Date: Sat, 17 Oct 2026 09:02:34 -1000
+Subject: [PATCH 17/20] kbase: only route generic BOs through the dma-heap when
+ imports stay CPU/GPU coherent
+
+On non-IO-coherent SoCs (RK3588 vendor kbase) the kernel strips
+BASE_MEM_COHERENT_SYSTEM from dma-heap imports while the system heap's CPU
+mapping stays cacheable, so host writes/reads go stale (dEQP smoke 2/8).
+Probe the first dma-heap allocation and fall back to native kbase
+allocations when it is not coherent. PANVK_KBASE_DMA_HEAP_FORCE=1 restores
+the old behaviour.
+---
+ src/panfrost/lib/kmod/kbase_kmod.c | 34 ++++++++++++++++++++++++++++--
+ 1 file changed, 32 insertions(+), 2 deletions(-)
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index 8c38eaf..e0658c6 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -93,6 +93,10 @@ struct kbase_kmod_dev {
+    /* Android dma-heap used for BOs which need to be shared with WSI. */
+    int dma_heap_fd;
+ 
++   /* Whether dma-heap imports come back CPU/GPU coherent: -1 unknown,
++    * 0 no (generic BOs then use native kbase allocations), 1 yes. */
++   int dma_heap_coherent;
++
+    /* Set when the CSF notification stream reports a queue-group error.
+     * Vulkan queue status queries use this latch instead of invalidating and
+     * reading every GPU subqueue context on every submission. */
+@@ -1418,6 +1422,7 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
+    kbase_dev->tracking_page = tracking_page;
+    kbase_dev->next_handle = 1;
+    kbase_dev->dma_heap_fd = -1;
++   kbase_dev->dma_heap_coherent = -1;
+    kbase_dev->kcpu.fence_fd = -1;
+    simple_mtx_init(&kbase_dev->kcpu.lock, mtx_plain);
+    simple_mtx_init(&kbase_dev->kcpu_export.lock, mtx_plain);
+@@ -1814,6 +1819,8 @@ kbase_kmod_bo_alloc_dmabuf(struct pan_kmod_dev *dev, uint64_t size,
+    return bo;
+ }
+ 
++static void kbase_kmod_bo_free(struct pan_kmod_bo *bo);
++
+ static struct pan_kmod_bo *
+ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev,
+                     struct pan_kmod_vm *exclusive_vm, uint64_t size,
+@@ -1822,11 +1829,34 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev,
+    struct kbase_kmod_dev *kbase_dev =
+       container_of(dev, struct kbase_kmod_dev, base);
+ 
++   /* Generic BOs only go through the dma-heap when the kernel keeps the
++    * import CPU/GPU coherent.  The system heap's CPU mapping is cacheable,
++    * and on non-IO-coherent SoCs (RK3588) kbase strips BASE_MEM_COHERENT_SYSTEM
++    * from the import, so CPU and GPU would see stale data without dma-buf
++    * cache maintenance.  Probe on the first allocation and fall back to native
++    * kbase allocations (which honour CACHED_CPU/MEM_SYNC) when incoherent.
++    * PANVK_KBASE_DMA_HEAP_FORCE=1 keeps the old unconditional behaviour. */
+    if (!exclusive_vm && kbase_dev->dma_heap_fd >= 0 &&
++       p_atomic_read(&kbase_dev->dma_heap_coherent) != 0 &&
+        !(kmod_flags & (PAN_KMOD_BO_FLAG_EXECUTABLE |
+                        PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT |
+-                       PAN_KMOD_BO_FLAG_CSF_EVENT)))
+-      return kbase_kmod_bo_alloc_dmabuf(dev, size, kmod_flags);
++                       PAN_KMOD_BO_FLAG_CSF_EVENT))) {
++      struct pan_kmod_bo *bo = kbase_kmod_bo_alloc_dmabuf(dev, size, kmod_flags);
++      if (!bo || p_atomic_read(&kbase_dev->dma_heap_coherent) == 1)
++         return bo;
++
++      const char *force = getenv("PANVK_KBASE_DMA_HEAP_FORCE");
++      struct kbase_kmod_bo *kbo = container_of(bo, struct kbase_kmod_bo, base);
++      if (kbo->cpu_gpu_coherent || (force && !strcmp(force, "1"))) {
++         p_atomic_set(&kbase_dev->dma_heap_coherent, 1);
++         return bo;
++      }
++
++      p_atomic_set(&kbase_dev->dma_heap_coherent, 0);
++      mesa_logw("kbase: dma-heap imports are not CPU/GPU coherent on this "
++                "device; using native kbase allocations for generic BOs");
++      kbase_kmod_bo_free(bo);
++   }
+ 
+    const uint64_t page_size = kbase_kmod_page_size();
+    uint64_t va_pages = (size + page_size - 1) / page_size;
+-- 
+2.47.3
+
+
+From 421748d802c6a1bc05c6cd7f2f26455ee795e1f1 Mon Sep 17 00:00:00 2001
+From: Grok Bot <bot@local>
+Date: Sat, 17 Oct 2026 09:39:02 -1000
+Subject: [PATCH 18/20] panvk/csf: limit the tiler bin-pointer budget of
+ layered tiler contexts
+
+A tiler context serves up to MAX_LAYERS_PER_TILER_DESC layers, but the
+hierarchy mask was chosen with a whole heap chunk of bin pointers per
+layer. Layered passes on large framebuffers then never complete (job
+timeout): 4096x4096x7, 32768x32768x8 and vkd3d-proton's attachment-less
+passes (32768x32768x256) on Mali-G610, panthor and kbase alike.
+
+Split the chunk between the layers of a context and cap the per-layer
+budget at 128 KiB for layered contexts (measured: 256 KiB still hangs).
+PANVK_TILER_BIN_BUDGET=<bytes> overrides the budget for investigation.
+---
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c | 24 ++++++++++++++++++++-
+ 1 file changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 2dc160e..243ee82 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -1425,8 +1425,30 @@ get_tiler_desc(struct panvk_cmd_buffer *cmdbuf)
+       assert(max_levels >= 2);
+ 
+       /* The tiler chunk start with a header of 64 bytes */
++      /* PANVK_TILER_BIN_BUDGET (bytes) overrides the per-context bin
++       * pointer budget, for investigating layered-rendering hangs. */
++      static int64_t bin_budget_env = -1;
++      if (bin_budget_env < 0) {
++         const char *e = getenv("PANVK_TILER_BIN_BUDGET");
++         bin_budget_env = e ? strtoll(e, NULL, 0) : 0;
++      }
++      /* A tiler context serves up to MAX_LAYERS_PER_TILER_DESC layers and
++       * the bin pointer arrays of all of them have to fit in the heap chunk
++       * together; budgeting a whole chunk per layer makes layered passes on
++       * large framebuffers (vkd3d's attachment-less passes: 32768x32768x256)
++       * never complete (job timeout). Split the chunk between the layers. */
++      unsigned ctx_layers =
++         CLAMP(cmdbuf->state.gfx.render.layer_count, 1, MAX_LAYERS_PER_TILER_DESC);
++      unsigned bin_budget = (phys_dev->csf.tiler.chunk_size - 64) / ctx_layers;
++      /* Measured on G610 (panthor and kbase): layered contexts with more
++       * than 128 KiB of bin pointers per layer time out (4096x4096x7,
++       * 32768x32768x8) even when chunk/ctx_layers is larger; cap it. */
++      if (ctx_layers > 1)
++         bin_budget = MIN2(bin_budget, 128 * 1024);
++      if (bin_budget_env > 0 && bin_budget_env < bin_budget)
++         bin_budget = bin_budget_env;
+       cfg.hierarchy_mask = panvk_select_tiler_hierarchy_mask(
+-         phys_dev, &cmdbuf->state.gfx, phys_dev->csf.tiler.chunk_size - 64);
++         phys_dev, &cmdbuf->state.gfx, bin_budget);
+       cfg.fb_width = fb->width_px;
+       cfg.fb_height = fb->height_px;
+ 
+-- 
+2.47.3
+
+
+From 964e4f2a5caf2eac164c9d5e1651564ef15363f2 Mon Sep 17 00:00:00 2001
+From: Abraham Taketa <abraham@localhost>
+Date: Sat, 17 Oct 2026 09:51:50 -1000
+Subject: [PATCH 19/20] panvk: route out-of-bounds software index fetches to
+ the OOB sink
+
+A NULL index buffer is bound as dev_addr 0x1000 with a zero range so the
+v10+ hardware IDVS path relies on its bounds check. The software vertex
+pull used by GPU pre-rasterization (stream output emulation) clamped OOB
+elements to 0 but still loaded element 0 from 0x1000, which is unmapped:
+TRANSLATION_FAULT at VA 0x1000 and CS_BUS_FAULT on kbase, a hang in
+test_index_buffer_edge_case_stream_output. Load from PAN_SHADER_OOB_ADDRESS
+instead when the element is out of bounds.
+---
+ src/panfrost/vulkan/panvk_vX_shader.c | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 56b611e..d3b87d2 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -956,8 +956,15 @@ panvk_poly_load_raw_vertex_id(nir_builder *b, nir_def *id)
+          .align_mul = 4);
+       nir_def *oob = nir_uge(b, id, range);
+       nir_def *el_id = nir_bcsel(b, oob, nir_imm_int(b, 0), id);
+-      nir_def *addr = nir_iadd(
+-         b, index_buffer, nir_u2u64(b, nir_imul(b, el_id, index_size)));
++      /* An out-of-bounds element must not be fetched from the index buffer:
++       * a NULL index buffer is bound as dev_addr 0x1000 with a zero range
++       * (see CmdBindIndexBuffer2), so element 0 is unmapped. Route OOB
++       * fetches to the OOB sink address, which reads as zero.
++       */
++      nir_def *addr = nir_bcsel(
++         b, oob, nir_imm_int64(b, PAN_SHADER_OOB_ADDRESS),
++         nir_iadd(b, index_buffer,
++                  nir_u2u64(b, nir_imul(b, el_id, index_size))));
+       nir_def *el8;
+       nir_def *el_rest;
+       nir_if *is8 = nir_push_if(b, nir_ieq_imm(b, index_size, 1));
+-- 
+2.47.3
+
+
+From f592c35200ce7826297272dd4088963550e12d27 Mon Sep 17 00:00:00 2001
+From: Abraham Taketa <abraham@localhost>
+Date: Sat, 17 Oct 2026 10:49:10 -1000
+Subject: [PATCH 20/20] kbase: back dma-buf BOs with write-combined DRM dumb
+ buffers when the dma-heap is incoherent
+
+0017 sends generic BOs to native kbase allocations when dma-heap imports are
+not CPU/GPU coherent (RK3588). Native SAME_VA regions cannot be mapped a
+second time (kbase get_unmapped_area rejects MAP_FIXED and address hints),
+so VK_EXT_map_memory_placed failed and 32-bit WoW64 (winevulkan) got
+VK_ERROR_MEMORY_MAP_FAILED. For BOs without an exclusive VM (exportable or
+placed-capable), allocate a DRM dumb buffer (PANVK_KBASE_WC_DRM, default
+/dev/dri/card0), export it as a dma-buf and import it into kbase. rockchip-drm
+maps dumb buffers write-combined, so the dma-buf CPU mapping needs no cache
+maintenance and can be placed anywhere. Falls back to native allocations.
+---
+ src/panfrost/lib/kmod/kbase_kmod.c | 100 +++++++++++++++++++++++++++++
+ 1 file changed, 100 insertions(+)
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index e0658c6..a806624 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -51,6 +51,7 @@
+ #include "util/log.h"
+ 
+ #include "drm-uapi/mali_kbase_ioctl.h"
++#include "drm-uapi/drm.h"
+ /* Only used as the interchange format for CSF interface information; no
+  * panthor functionality is required. */
+ #include "drm-uapi/panthor_drm.h"
+@@ -97,6 +98,13 @@ struct kbase_kmod_dev {
+     * 0 no (generic BOs then use native kbase allocations), 1 yes. */
+    int dma_heap_coherent;
+ 
++   /* DRM device whose dumb buffers are mapped write-combined (rockchip-drm
++    * does so by default).  Used for BOs that need a dma-buf (placed maps,
++    * export) when the dma-heap is not coherent: a WC CPU mapping needs no
++    * cache maintenance on a non-IO-coherent GPU.  -2 = not opened yet,
++    * -1 = unavailable. */
++   int wc_drm_fd;
++
+    /* Set when the CSF notification stream reports a queue-group error.
+     * Vulkan queue status queries use this latch instead of invalidating and
+     * reading every GPU subqueue context on every submission. */
+@@ -1423,6 +1431,7 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
+    kbase_dev->next_handle = 1;
+    kbase_dev->dma_heap_fd = -1;
+    kbase_dev->dma_heap_coherent = -1;
++   kbase_dev->wc_drm_fd = -2;
+    kbase_dev->kcpu.fence_fd = -1;
+    simple_mtx_init(&kbase_dev->kcpu.lock, mtx_plain);
+    simple_mtx_init(&kbase_dev->kcpu_export.lock, mtx_plain);
+@@ -1545,6 +1554,8 @@ kbase_kmod_dev_destroy(struct pan_kmod_dev *dev)
+ 
+    if (kbase_dev->dma_heap_fd >= 0)
+       close(kbase_dev->dma_heap_fd);
++   if (kbase_dev->wc_drm_fd >= 0)
++      close(kbase_dev->wc_drm_fd);
+ 
+    pan_kmod_dev_cleanup(dev);
+    pan_kmod_free(dev->allocator, kbase_dev);
+@@ -1821,6 +1832,81 @@ kbase_kmod_bo_alloc_dmabuf(struct pan_kmod_dev *dev, uint64_t size,
+ 
+ static void kbase_kmod_bo_free(struct pan_kmod_bo *bo);
+ 
++/* Allocate a write-combined, dma-buf backed BO from a DRM dumb buffer
++ * (PANVK_KBASE_WC_DRM, default /dev/dri/card0; "none" disables).  The
++ * dumb buffer is exported as a dma-buf, imported into kbase (UMM) and
++ * CPU-mapped through the dma-buf, which the exporter maps WC.  Such a BO
++ * can be mapped a second time at a caller-chosen address
++ * (VK_EXT_map_memory_placed, used by 32-bit WoW64), unlike a native
++ * SAME_VA kbase region, and needs no MEM_SYNC. */
++static struct pan_kmod_bo *
++kbase_kmod_bo_alloc_wc_dumb(struct pan_kmod_dev *dev, uint64_t size,
++                            uint32_t kmod_flags)
++{
++   struct kbase_kmod_dev *kbase_dev =
++      container_of(dev, struct kbase_kmod_dev, base);
++   int fd = p_atomic_read(&kbase_dev->wc_drm_fd);
++
++   if (fd == -2) {
++      const char *path = getenv("PANVK_KBASE_WC_DRM");
++      if (!path || !path[0])
++         path = "/dev/dri/card0";
++      int nfd = strcmp(path, "none") ? open(path, O_RDWR | O_CLOEXEC) : -1;
++      if (nfd < 0)
++         mesa_logw("kbase: no WC dma-buf exporter (%s): %s", path,
++                   strerror(errno));
++      else
++         mesa_logi("kbase: using %s dumb buffers for dma-buf BOs", path);
++      fd = p_atomic_cmpxchg(&kbase_dev->wc_drm_fd, -2, nfd);
++      if (fd == -2)
++         fd = nfd;
++      else if (nfd >= 0)
++         close(nfd);
++   }
++   if (fd < 0)
++      return NULL;
++
++   const uint64_t page_size = kbase_kmod_page_size();
++   const uint64_t len = ALIGN_POT(size, page_size);
++   if (DIV_ROUND_UP(len, 4096) > UINT32_MAX)
++      return NULL;
++
++   struct drm_mode_create_dumb create = {
++      .width = 1024,
++      .height = (uint32_t)DIV_ROUND_UP(len, 4096),
++      .bpp = 32,
++   };
++   if (ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &create)) {
++      mesa_logw("kbase: dumb buffer of %" PRIu64 " bytes failed: %s", len,
++                strerror(errno));
++      return NULL;
++   }
++
++   struct drm_prime_handle prime = {
++      .handle = create.handle,
++      .flags = DRM_CLOEXEC | DRM_RDWR,
++      .fd = -1,
++   };
++   int ret = ioctl(fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &prime);
++   struct drm_mode_destroy_dumb destroy = { .handle = create.handle };
++   ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
++   if (ret) {
++      mesa_logw("kbase: PRIME export of dumb buffer failed: %s",
++                strerror(errno));
++      return NULL;
++   }
++
++   struct pan_kmod_bo *bo = kbase_kmod_import_dmabuf(
++      dev, NULL, prime.fd, create.size, kmod_flags, false);
++   close(prime.fd);
++   if (bo) {
++      struct kbase_kmod_bo *kbo = container_of(bo, struct kbase_kmod_bo, base);
++      /* WC CPU mapping: no CPU cache to maintain. */
++      kbo->cpu_gpu_coherent = true;
++   }
++   return bo;
++}
++
+ static struct pan_kmod_bo *
+ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev,
+                     struct pan_kmod_vm *exclusive_vm, uint64_t size,
+@@ -1858,6 +1944,20 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev,
+       kbase_kmod_bo_free(bo);
+    }
+ 
++   /* BOs without an exclusive VM may be exported or placed-mapped, which
++    * needs a dma-buf.  With an incoherent (or no) dma-heap, use a WC dumb
++    * buffer; fall back to a native allocation if that is unavailable. */
++   if (!exclusive_vm &&
++       !(kmod_flags & (PAN_KMOD_BO_FLAG_EXECUTABLE |
++                       PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT |
++                       PAN_KMOD_BO_FLAG_CSF_EVENT |
++                       PAN_KMOD_BO_FLAG_NO_MMAP))) {
++      struct pan_kmod_bo *bo = kbase_kmod_bo_alloc_wc_dumb(dev, size,
++                                                           kmod_flags);
++      if (bo)
++         return bo;
++   }
++
+    const uint64_t page_size = kbase_kmod_page_size();
+    uint64_t va_pages = (size + page_size - 1) / page_size;
+ 
+-- 
+2.47.3
+

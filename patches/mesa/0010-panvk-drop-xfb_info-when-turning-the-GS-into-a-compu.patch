@@ -1,0 +1,30 @@
+From 778956f4fd1310bbc37efd6c395361dc5b8289fd Mon Sep 17 00:00:00 2001
+From: Grok Bot <bot@local>
+Date: Sat, 17 Oct 2026 00:52:25 -1000
+Subject: [PATCH 10/13] panvk: drop xfb_info when turning the GS into a compute
+ kernel
+
+nir_validate requires xfb_info only on VS/TES/GS; the GS kernel kept it
+(asserting builds abort in every transform_feedback case with a GS
+kernel). The XFB layout was already gathered into gpu_prerast.xfb.
+---
+ src/panfrost/vulkan/panvk_vX_shader.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 47b815b..73f810f 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -2429,6 +2429,9 @@ panvk_gpu_prerast_lower_gs(nir_shader *nir,
+    nir_remove_dead_variables(nir, nir_var_shader_in | nir_var_shader_out,
+                              NULL);
+ 
++   /* XFB was gathered into gpu_prerast.xfb already; a compute shader must
++    * not carry xfb_info (nir_validate). */
++   nir->xfb_info = NULL;
+    nir->info.stage = MESA_SHADER_COMPUTE;
+    memset(&nir->info.cs, 0, sizeof(nir->info.cs));
+    nir->info.workgroup_size[0] = 1;
+-- 
+2.47.3
+

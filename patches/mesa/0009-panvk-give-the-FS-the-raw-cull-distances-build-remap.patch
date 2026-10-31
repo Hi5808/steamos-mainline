@@ -1,0 +1,168 @@
+From f8efd007b9ecc898f851f2a8cdbcc84fe665f9e7 Mon Sep 17 00:00:00 2001
+From: Grok Bot <bot@local>
+Date: Sat, 17 Oct 2026 00:43:30 -1000
+Subject: [PATCH 09/13] panvk: give the FS the raw cull distances; build
+ remapped GS/TCS clip/cull loads with the builder
+
+The CULL_DIST varyings carry interpolated is-negative flags for the FS
+cull test, so a FS reading gl_CullDistance got 0.0. VS/TES/GS now also
+write the raw cull vec4s to two panvk-internal slots (BOUNDING_BOX0/1,
+which never reach a FS otherwise), and the FS lowering reads those.
+
+Also construct the remapped per-vertex input loads with
+nir_load_per_vertex_input instead of cloning the instruction, which left
+stale use-list entries (nir_validate nr_tagged_srcs).
+---
+ src/panfrost/vulkan/panvk_vX_shader.c | 62 +++++++++++++++++++--------
+ 1 file changed, 45 insertions(+), 17 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index d242eeb..47b815b 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -438,6 +438,17 @@ panvk_get_spirv_options(UNUSED struct vk_physical_device *vk_pdev,
+ 
+ #define PANVK_CULL_ALL_NEGATIVE_MIN (1.0f - 1.0f / 65536.0f)
+ 
++/* The CULL_DIST slots carry interpolated "is negative" flags for the FS
++ * cull test, so the raw cull distances a FS may read travel in two extra
++ * panvk-internal slots (only ever VS/TES/GS outputs and FS inputs here;
++ * other drivers reuse these slots internally the same way).
++ */
++#define PANVK_VARYING_SLOT_CULL_RAW0 VARYING_SLOT_BOUNDING_BOX0
++#define PANVK_VARYING_SLOT_CULL_RAW1 VARYING_SLOT_BOUNDING_BOX1
++#define PANVK_VARYING_BIT_CULL_RAW                                             \
++   (BITFIELD64_BIT(PANVK_VARYING_SLOT_CULL_RAW0) |                             \
++    BITFIELD64_BIT(PANVK_VARYING_SLOT_CULL_RAW1))
++
+ struct panvk_dist_elem {
+    nir_variable *var;
+    unsigned idx;
+@@ -521,7 +532,7 @@ panvk_create_dist_var(nir_shader *nir, nir_variable_mode mode,
+ static void
+ panvk_store_packed_dists(nir_builder *b, const struct panvk_dist_elem clip[8],
+                          const struct panvk_dist_elem cull[8], unsigned nclip,
+-                         unsigned ncull, nir_variable *outs[4])
++                         unsigned ncull, nir_variable *outs[6])
+ {
+    nir_def *clip_v[8], *cull_v[8];
+    for (unsigned i = 0; i < 8; i++) {
+@@ -534,7 +545,7 @@ panvk_store_packed_dists(nir_builder *b, const struct panvk_dist_elem clip[8],
+             : nir_imm_float(b, 0.0f);
+    }
+ 
+-   for (unsigned i = 0; i < 4; i++) {
++   for (unsigned i = 0; i < 6; i++) {
+       if (outs[i])
+          nir_store_var(b, outs[i],
+                        nir_vec(b, i < 2 ? &clip_v[(i % 2) * 4]
+@@ -545,7 +556,7 @@ panvk_store_packed_dists(nir_builder *b, const struct panvk_dist_elem clip[8],
+ 
+ static void
+ panvk_create_packed_dist_outputs(nir_shader *nir, unsigned nclip,
+-                                 unsigned ncull, nir_variable *outs[4])
++                                 unsigned ncull, nir_variable *outs[6])
+ {
+    outs[0] = nclip ? panvk_create_dist_var(nir, nir_var_shader_out,
+                                            VARYING_SLOT_CLIP_DIST0, "clip0")
+@@ -559,6 +570,14 @@ panvk_create_packed_dist_outputs(nir_shader *nir, unsigned nclip,
+    outs[3] = ncull > 4 ? panvk_create_dist_var(nir, nir_var_shader_out,
+                                                VARYING_SLOT_CULL_DIST1, "cull1")
+                        : NULL;
++   outs[4] = ncull ? panvk_create_dist_var(nir, nir_var_shader_out,
++                                           PANVK_VARYING_SLOT_CULL_RAW0,
++                                           "cull_raw0")
++                   : NULL;
++   outs[5] = ncull > 4 ? panvk_create_dist_var(nir, nir_var_shader_out,
++                                               PANVK_VARYING_SLOT_CULL_RAW1,
++                                               "cull_raw1")
++                       : NULL;
+ }
+ 
+ static bool
+@@ -574,7 +593,7 @@ panvk_lower_clip_cull_vs(nir_shader *nir)
+ 
+    nir_builder b =
+       nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(nir)));
+-   nir_variable *outs[4];
++   nir_variable *outs[6];
+    panvk_create_packed_dist_outputs(nir, nclip, ncull, outs);
+    panvk_store_packed_dists(&b, clip, cull, nclip, ncull, outs);
+    panvk_dist_vars_to_temp(nir, clip, cull);
+@@ -599,7 +618,7 @@ panvk_lower_clip_cull_gs(nir_shader *nir)
+    const unsigned ncull = nir->info.cull_distance_array_size;
+    assert(nclip <= 8 && ncull <= 8);
+ 
+-   nir_variable *outs[4];
++   nir_variable *outs[6];
+    panvk_create_packed_dist_outputs(nir, nclip, ncull, outs);
+ 
+    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+@@ -696,19 +715,14 @@ panvk_remap_dist_inputs_intr(nir_builder *b, nir_intrinsic_instr *intr,
+       const unsigned e = e0 + c;
+       const bool is_cull = e >= nclip;
+       const unsigned d = is_cull ? e - nclip : e;
+-      nir_intrinsic_instr *ld =
+-         nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
+-      ld->num_components = 1;
+-      ld->def.num_components = 1;
+       nir_io_semantics nsem = sem;
+       nsem.location = (is_cull ? VARYING_SLOT_CULL_DIST0
+                                : VARYING_SLOT_CLIP_DIST0) + d / 4;
+       nsem.num_slots = 1;
+-      nir_intrinsic_set_io_semantics(ld, nsem);
+-      nir_intrinsic_set_component(ld, d % 4);
+-      nir_builder_instr_insert(b, &ld->instr);
+-      nir_src_rewrite(nir_get_io_offset_src(ld), nir_imm_int(b, 0));
+-      comps[c] = &ld->def;
++      comps[c] = nir_load_per_vertex_input(
++         b, 1, intr->def.bit_size, intr->src[0].ssa, nir_imm_int(b, 0),
++         .base = nir_intrinsic_base(intr), .component = d % 4,
++         .dest_type = nir_intrinsic_dest_type(intr), .io_semantics = nsem);
+    }
+    nir_def_replace(&intr->def, nir_vec(b, comps, ncomp));
+    return true;
+@@ -766,6 +780,18 @@ panvk_lower_clip_cull_fs(nir_shader *nir, uint64_t prev_outputs,
+       kill = nir_ior(&b, kill, nir_bany(&b, nir_flt_imm(&b, v, 0.0)));
+    }
+ 
++   nir_def *raw[2] = {NULL};
++   for (unsigned i = 0; i < 2; i++) {
++      const gl_varying_slot loc = PANVK_VARYING_SLOT_CULL_RAW0 + i;
++      if (!(prev_outputs & BITFIELD64_BIT(loc)) ||
++          !(old_cull[i * 4].var || old_cull[i * 4 + 1].var ||
++            old_cull[i * 4 + 2].var || old_cull[i * 4 + 3].var))
++         continue;
++      raw[i] = nir_load_var(
++         &b, panvk_create_dist_var(nir, nir_var_shader_in, loc,
++                                   i ? "cull_raw1" : "cull_raw0"));
++   }
++
+    for (unsigned i = 0; i < 8; i++) {
+       if (old_clip[i].var) {
+          nir_def *v = vals[i / 4] ? nir_channel(&b, vals[i / 4], i % 4)
+@@ -773,8 +799,9 @@ panvk_lower_clip_cull_fs(nir_shader *nir, uint64_t prev_outputs,
+          nir_store_array_var_imm(&b, old_clip[i].var, old_clip[i].idx, v, 1);
+       }
+       if (old_cull[i].var) {
+-         nir_store_array_var_imm(&b, old_cull[i].var, old_cull[i].idx,
+-                                 nir_imm_float(&b, 0.0f), 1);
++         nir_def *v = raw[i / 4] ? nir_channel(&b, raw[i / 4], i % 4)
++                                 : nir_imm_float(&b, 0.0f);
++         nir_store_array_var_imm(&b, old_cull[i].var, old_cull[i].idx, v, 1);
+       }
+    }
+ 
+@@ -3991,7 +4018,8 @@ panvk_compile_shader(struct panvk_device *dev,
+ 
+       uint64_t prev_dist_outputs =
+          VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1 |
+-         VARYING_BIT_CULL_DIST0 | VARYING_BIT_CULL_DIST1;
++         VARYING_BIT_CULL_DIST0 | VARYING_BIT_CULL_DIST1 |
++         PANVK_VARYING_BIT_CULL_RAW;
+       if (vs_varying_layout) {
+          prev_dist_outputs = 0;
+          for (unsigned i = 0; i < vs_varying_layout->count; i++) {
+-- 
+2.47.3
+

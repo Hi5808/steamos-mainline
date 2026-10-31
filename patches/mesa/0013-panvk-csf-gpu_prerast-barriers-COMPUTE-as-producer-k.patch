@@ -1,0 +1,71 @@
+From d5e258e8b151357827b8bea270fd28e167cf391f Mon Sep 17 00:00:00 2001
+From: Grok Bot <bot@local>
+Date: Sat, 17 Oct 2026 00:59:08 -1000
+Subject: [PATCH 13/13] panvk/csf: gpu_prerast barriers: COMPUTE as producer,
+ keep tiler self-wait when waited on
+
+A VS that writes memory runs as a gpu_prerast compute kernel on the
+COMPUTE subqueue, but a barrier with a pre-raster source stage only
+waited on the vertex/tiler subqueue, so later reads could see stale VS
+storage writes. Add COMPUTE to the source subqueues in that case.
+
+Inside a render pass the tiler subqueue self-wait is dropped, but since
+gpu_prerast also makes COMPUTE a consumer of pre-raster stages, COMPUTE
+can wait on the tiler subqueue, whose sync object was then signalled
+without waiting for its jobs (emit_barrier_csf asserts wait_sb_mask).
+Keep the self-wait when another subqueue waits on the tiler subqueue.
+---
+ src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c | 29 +++++++++++++++++--
+ 1 file changed, 26 insertions(+), 3 deletions(-)
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+index 61fe19f..c949e1d 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+@@ -392,6 +392,19 @@ add_execution_dependency(uint32_t wait_masks[static PANVK_SUBQUEUE_COUNT],
+                       VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT)))
+       dst_subqueues |= BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE);
+ 
++   /* ...and a producer: storage writes from a lowered VS/TCS/TES/GS land
++    * on the COMPUTE subqueue, so a barrier whose source is one of those
++    * stages must wait for it too. */
++   if (gpu_prerast &&
++       (src_stages & (VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
++                      VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
++                      VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
++                      VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
++                      VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
++                      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
++                      VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT)))
++      src_subqueues |= BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE);
++
+    const bool dst_host = dst_stages & VK_PIPELINE_STAGE_2_HOST_BIT;
+ 
+    /* nothing to wait */
+@@ -538,10 +551,20 @@ collect_cs_deps(struct panvk_cmd_buffer *cmdbuf, const VkDependencyInfo *info,
+          assert(!(wait_masks[i] & BITFIELD_BIT(PANVK_SUBQUEUE_FRAGMENT)));
+ 
+       /* skip the tiler subqueue self-wait because we use the same
+-       * scoreboard slot for the idvs jobs
++       * scoreboard slot for the idvs jobs, unless another subqueue waits
++       * on it (gpu_prerast makes COMPUTE a consumer of the pre-raster
++       * stages): the tiler subqueue then has to wait for its own work
++       * before signalling its sync object.
+        */
+-      wait_masks[PANVK_SUBQUEUE_VERTEX_TILER] &=
+-         ~BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER);
++      bool vt_waited = false;
++      for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
++         if (i != PANVK_SUBQUEUE_VERTEX_TILER &&
++             (wait_masks[i] & BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER)))
++            vt_waited = true;
++      }
++      if (!vt_waited)
++         wait_masks[PANVK_SUBQUEUE_VERTEX_TILER] &=
++            ~BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER);
+    }
+ 
+    for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+-- 
+2.47.3
+

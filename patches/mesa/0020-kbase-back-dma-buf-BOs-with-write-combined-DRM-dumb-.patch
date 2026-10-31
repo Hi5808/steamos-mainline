@@ -1,0 +1,168 @@
+From f592c35200ce7826297272dd4088963550e12d27 Mon Sep 17 00:00:00 2001
+From: Abraham Taketa <abraham@localhost>
+Date: Sat, 17 Oct 2026 10:49:10 -1000
+Subject: [PATCH] kbase: back dma-buf BOs with write-combined DRM dumb buffers
+ when the dma-heap is incoherent
+
+0017 sends generic BOs to native kbase allocations when dma-heap imports are
+not CPU/GPU coherent (RK3588). Native SAME_VA regions cannot be mapped a
+second time (kbase get_unmapped_area rejects MAP_FIXED and address hints),
+so VK_EXT_map_memory_placed failed and 32-bit WoW64 (winevulkan) got
+VK_ERROR_MEMORY_MAP_FAILED. For BOs without an exclusive VM (exportable or
+placed-capable), allocate a DRM dumb buffer (PANVK_KBASE_WC_DRM, default
+/dev/dri/card0), export it as a dma-buf and import it into kbase. rockchip-drm
+maps dumb buffers write-combined, so the dma-buf CPU mapping needs no cache
+maintenance and can be placed anywhere. Falls back to native allocations.
+---
+ src/panfrost/lib/kmod/kbase_kmod.c | 100 +++++++++++++++++++++++++++++
+ 1 file changed, 100 insertions(+)
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index e0658c6..a806624 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -51,6 +51,7 @@
+ #include "util/log.h"
+ 
+ #include "drm-uapi/mali_kbase_ioctl.h"
++#include "drm-uapi/drm.h"
+ /* Only used as the interchange format for CSF interface information; no
+  * panthor functionality is required. */
+ #include "drm-uapi/panthor_drm.h"
+@@ -97,6 +98,13 @@ struct kbase_kmod_dev {
+     * 0 no (generic BOs then use native kbase allocations), 1 yes. */
+    int dma_heap_coherent;
+ 
++   /* DRM device whose dumb buffers are mapped write-combined (rockchip-drm
++    * does so by default).  Used for BOs that need a dma-buf (placed maps,
++    * export) when the dma-heap is not coherent: a WC CPU mapping needs no
++    * cache maintenance on a non-IO-coherent GPU.  -2 = not opened yet,
++    * -1 = unavailable. */
++   int wc_drm_fd;
++
+    /* Set when the CSF notification stream reports a queue-group error.
+     * Vulkan queue status queries use this latch instead of invalidating and
+     * reading every GPU subqueue context on every submission. */
+@@ -1423,6 +1431,7 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
+    kbase_dev->next_handle = 1;
+    kbase_dev->dma_heap_fd = -1;
+    kbase_dev->dma_heap_coherent = -1;
++   kbase_dev->wc_drm_fd = -2;
+    kbase_dev->kcpu.fence_fd = -1;
+    simple_mtx_init(&kbase_dev->kcpu.lock, mtx_plain);
+    simple_mtx_init(&kbase_dev->kcpu_export.lock, mtx_plain);
+@@ -1545,6 +1554,8 @@ kbase_kmod_dev_destroy(struct pan_kmod_dev *dev)
+ 
+    if (kbase_dev->dma_heap_fd >= 0)
+       close(kbase_dev->dma_heap_fd);
++   if (kbase_dev->wc_drm_fd >= 0)
++      close(kbase_dev->wc_drm_fd);
+ 
+    pan_kmod_dev_cleanup(dev);
+    pan_kmod_free(dev->allocator, kbase_dev);
+@@ -1821,6 +1832,81 @@ kbase_kmod_bo_alloc_dmabuf(struct pan_kmod_dev *dev, uint64_t size,
+ 
+ static void kbase_kmod_bo_free(struct pan_kmod_bo *bo);
+ 
++/* Allocate a write-combined, dma-buf backed BO from a DRM dumb buffer
++ * (PANVK_KBASE_WC_DRM, default /dev/dri/card0; "none" disables).  The
++ * dumb buffer is exported as a dma-buf, imported into kbase (UMM) and
++ * CPU-mapped through the dma-buf, which the exporter maps WC.  Such a BO
++ * can be mapped a second time at a caller-chosen address
++ * (VK_EXT_map_memory_placed, used by 32-bit WoW64), unlike a native
++ * SAME_VA kbase region, and needs no MEM_SYNC. */
++static struct pan_kmod_bo *
++kbase_kmod_bo_alloc_wc_dumb(struct pan_kmod_dev *dev, uint64_t size,
++                            uint32_t kmod_flags)
++{
++   struct kbase_kmod_dev *kbase_dev =
++      container_of(dev, struct kbase_kmod_dev, base);
++   int fd = p_atomic_read(&kbase_dev->wc_drm_fd);
++
++   if (fd == -2) {
++      const char *path = getenv("PANVK_KBASE_WC_DRM");
++      if (!path || !path[0])
++         path = "/dev/dri/card0";
++      int nfd = strcmp(path, "none") ? open(path, O_RDWR | O_CLOEXEC) : -1;
++      if (nfd < 0)
++         mesa_logw("kbase: no WC dma-buf exporter (%s): %s", path,
++                   strerror(errno));
++      else
++         mesa_logi("kbase: using %s dumb buffers for dma-buf BOs", path);
++      fd = p_atomic_cmpxchg(&kbase_dev->wc_drm_fd, -2, nfd);
++      if (fd == -2)
++         fd = nfd;
++      else if (nfd >= 0)
++         close(nfd);
++   }
++   if (fd < 0)
++      return NULL;
++
++   const uint64_t page_size = kbase_kmod_page_size();
++   const uint64_t len = ALIGN_POT(size, page_size);
++   if (DIV_ROUND_UP(len, 4096) > UINT32_MAX)
++      return NULL;
++
++   struct drm_mode_create_dumb create = {
++      .width = 1024,
++      .height = (uint32_t)DIV_ROUND_UP(len, 4096),
++      .bpp = 32,
++   };
++   if (ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &create)) {
++      mesa_logw("kbase: dumb buffer of %" PRIu64 " bytes failed: %s", len,
++                strerror(errno));
++      return NULL;
++   }
++
++   struct drm_prime_handle prime = {
++      .handle = create.handle,
++      .flags = DRM_CLOEXEC | DRM_RDWR,
++      .fd = -1,
++   };
++   int ret = ioctl(fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &prime);
++   struct drm_mode_destroy_dumb destroy = { .handle = create.handle };
++   ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
++   if (ret) {
++      mesa_logw("kbase: PRIME export of dumb buffer failed: %s",
++                strerror(errno));
++      return NULL;
++   }
++
++   struct pan_kmod_bo *bo = kbase_kmod_import_dmabuf(
++      dev, NULL, prime.fd, create.size, kmod_flags, false);
++   close(prime.fd);
++   if (bo) {
++      struct kbase_kmod_bo *kbo = container_of(bo, struct kbase_kmod_bo, base);
++      /* WC CPU mapping: no CPU cache to maintain. */
++      kbo->cpu_gpu_coherent = true;
++   }
++   return bo;
++}
++
+ static struct pan_kmod_bo *
+ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev,
+                     struct pan_kmod_vm *exclusive_vm, uint64_t size,
+@@ -1858,6 +1944,20 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev,
+       kbase_kmod_bo_free(bo);
+    }
+ 
++   /* BOs without an exclusive VM may be exported or placed-mapped, which
++    * needs a dma-buf.  With an incoherent (or no) dma-heap, use a WC dumb
++    * buffer; fall back to a native allocation if that is unavailable. */
++   if (!exclusive_vm &&
++       !(kmod_flags & (PAN_KMOD_BO_FLAG_EXECUTABLE |
++                       PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT |
++                       PAN_KMOD_BO_FLAG_CSF_EVENT |
++                       PAN_KMOD_BO_FLAG_NO_MMAP))) {
++      struct pan_kmod_bo *bo = kbase_kmod_bo_alloc_wc_dumb(dev, size,
++                                                           kmod_flags);
++      if (bo)
++         return bo;
++   }
++
+    const uint64_t page_size = kbase_kmod_page_size();
+    uint64_t va_pages = (size + page_size - 1) / page_size;
+ 
+-- 
+2.47.3
+

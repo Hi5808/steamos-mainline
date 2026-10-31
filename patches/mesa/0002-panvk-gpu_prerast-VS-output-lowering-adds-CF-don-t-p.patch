@@ -1,0 +1,28 @@
+From 19cfc8b34acc18546492192abe5582b02e1f92b0 Mon Sep 17 00:00:00 2001
+From: Grok Bot <bot@local>
+Date: Fri, 16 Oct 2026 23:45:47 -1000
+Subject: [PATCH 02/13] panvk: gpu_prerast VS-output lowering adds CF, don't
+ preserve CF metadata
+
+---
+ src/panfrost/vulkan/panvk_vX_shader.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index f21b612..e7a404e 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -1031,8 +1031,9 @@ panvk_gpu_prerast_lower_vs_before_gs_intr(nir_builder *b,
+ static bool
+ panvk_gpu_prerast_lower_vs_outputs(nir_shader *vs)
+ {
++   /* The callback wraps each store in nir_push_if, so CF metadata is lost. */
+    return nir_shader_intrinsics_pass(vs, panvk_gpu_prerast_lower_vs_before_gs_intr,
+-                                     nir_metadata_control_flow, NULL);
++                                     nir_metadata_none, NULL);
+ }
+ 
+ /* Output slot types seen by the lowered VS, so the passthrough stores each
+-- 
+2.47.3
+

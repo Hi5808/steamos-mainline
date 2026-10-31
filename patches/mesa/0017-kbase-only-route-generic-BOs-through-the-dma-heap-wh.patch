@@ -1,0 +1,88 @@
+From 512908d8c6e429c1422b7d950de24f81c9d40f72 Mon Sep 17 00:00:00 2001
+From: Grok Bot <bot@local>
+Date: Sat, 17 Oct 2026 09:02:34 -1000
+Subject: [PATCH] kbase: only route generic BOs through the dma-heap when
+ imports stay CPU/GPU coherent
+
+On non-IO-coherent SoCs (RK3588 vendor kbase) the kernel strips
+BASE_MEM_COHERENT_SYSTEM from dma-heap imports while the system heap's CPU
+mapping stays cacheable, so host writes/reads go stale (dEQP smoke 2/8).
+Probe the first dma-heap allocation and fall back to native kbase
+allocations when it is not coherent. PANVK_KBASE_DMA_HEAP_FORCE=1 restores
+the old behaviour.
+---
+ src/panfrost/lib/kmod/kbase_kmod.c | 34 ++++++++++++++++++++++++++++--
+ 1 file changed, 32 insertions(+), 2 deletions(-)
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index 8c38eaf..e0658c6 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -93,6 +93,10 @@ struct kbase_kmod_dev {
+    /* Android dma-heap used for BOs which need to be shared with WSI. */
+    int dma_heap_fd;
+ 
++   /* Whether dma-heap imports come back CPU/GPU coherent: -1 unknown,
++    * 0 no (generic BOs then use native kbase allocations), 1 yes. */
++   int dma_heap_coherent;
++
+    /* Set when the CSF notification stream reports a queue-group error.
+     * Vulkan queue status queries use this latch instead of invalidating and
+     * reading every GPU subqueue context on every submission. */
+@@ -1418,6 +1422,7 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
+    kbase_dev->tracking_page = tracking_page;
+    kbase_dev->next_handle = 1;
+    kbase_dev->dma_heap_fd = -1;
++   kbase_dev->dma_heap_coherent = -1;
+    kbase_dev->kcpu.fence_fd = -1;
+    simple_mtx_init(&kbase_dev->kcpu.lock, mtx_plain);
+    simple_mtx_init(&kbase_dev->kcpu_export.lock, mtx_plain);
+@@ -1814,6 +1819,8 @@ kbase_kmod_bo_alloc_dmabuf(struct pan_kmod_dev *dev, uint64_t size,
+    return bo;
+ }
+ 
++static void kbase_kmod_bo_free(struct pan_kmod_bo *bo);
++
+ static struct pan_kmod_bo *
+ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev,
+                     struct pan_kmod_vm *exclusive_vm, uint64_t size,
+@@ -1822,11 +1829,34 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev,
+    struct kbase_kmod_dev *kbase_dev =
+       container_of(dev, struct kbase_kmod_dev, base);
+ 
++   /* Generic BOs only go through the dma-heap when the kernel keeps the
++    * import CPU/GPU coherent.  The system heap's CPU mapping is cacheable,
++    * and on non-IO-coherent SoCs (RK3588) kbase strips BASE_MEM_COHERENT_SYSTEM
++    * from the import, so CPU and GPU would see stale data without dma-buf
++    * cache maintenance.  Probe on the first allocation and fall back to native
++    * kbase allocations (which honour CACHED_CPU/MEM_SYNC) when incoherent.
++    * PANVK_KBASE_DMA_HEAP_FORCE=1 keeps the old unconditional behaviour. */
+    if (!exclusive_vm && kbase_dev->dma_heap_fd >= 0 &&
++       p_atomic_read(&kbase_dev->dma_heap_coherent) != 0 &&
+        !(kmod_flags & (PAN_KMOD_BO_FLAG_EXECUTABLE |
+                        PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT |
+-                       PAN_KMOD_BO_FLAG_CSF_EVENT)))
+-      return kbase_kmod_bo_alloc_dmabuf(dev, size, kmod_flags);
++                       PAN_KMOD_BO_FLAG_CSF_EVENT))) {
++      struct pan_kmod_bo *bo = kbase_kmod_bo_alloc_dmabuf(dev, size, kmod_flags);
++      if (!bo || p_atomic_read(&kbase_dev->dma_heap_coherent) == 1)
++         return bo;
++
++      const char *force = getenv("PANVK_KBASE_DMA_HEAP_FORCE");
++      struct kbase_kmod_bo *kbo = container_of(bo, struct kbase_kmod_bo, base);
++      if (kbo->cpu_gpu_coherent || (force && !strcmp(force, "1"))) {
++         p_atomic_set(&kbase_dev->dma_heap_coherent, 1);
++         return bo;
++      }
++
++      p_atomic_set(&kbase_dev->dma_heap_coherent, 0);
++      mesa_logw("kbase: dma-heap imports are not CPU/GPU coherent on this "
++                "device; using native kbase allocations for generic BOs");
++      kbase_kmod_bo_free(bo);
++   }
+ 
+    const uint64_t page_size = kbase_kmod_page_size();
+    uint64_t va_pages = (size + page_size - 1) / page_size;
+-- 
+2.47.3
+
